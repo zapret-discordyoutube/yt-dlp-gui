@@ -8,11 +8,15 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -35,6 +39,9 @@ const (
 	bigFile       = 64 << 20
 	workersSmall  = 12
 	workersBig    = 16
+	workersFar    = 48      // VK: один поток из России 4,5 МБ/с, 16 — 35, 48 — 52, 96 — 46
+	workersSite   = 8       // незнакомый сайт: больше соединений — повод отказать
+	directStreak  = 30      // столько неудач подряд — отдаём файл штатному загрузчику
 	probeFrom     = 8 << 20 // файлы меньше не проверяем: начало отдают и негодные ссылки
 	refusedDead   = 4       // столько 403 подряд — ссылка негодна
 	maxRefresh    = 3       // новых разборов на задачу: частые YouTube принимает за бота
@@ -52,6 +59,9 @@ type trackSpec struct {
 	URL     string            `json:"url"`
 	Size    int64             `json:"size"`
 	Headers map[string]string `json:"headers"`
+	// Direct — файл не YouTube, а любого другого сайта: размер и умение
+	// отдавать куски выясняем сами, запасных ссылок нет.
+	Direct bool `json:"direct"`
 }
 
 // hostStat — что известно о видеосервере; общее для всех задач.
@@ -63,6 +73,7 @@ type hostStat struct {
 
 type fetcher struct {
 	client *http.Client
+	direct *http.Client // для сайтов по ссылкам людей: не ходит на внутренние адреса
 	// links — свежие ссылки ролика: «формат/размер» → адрес.
 	links func(ctx context.Context, page string) (map[string]string, error)
 	// allowed — подмена для тестов: качаем только с видеосерверов YouTube.
@@ -75,16 +86,33 @@ type fetcher struct {
 
 func newFetcher(c *Config, links func(ctx context.Context, page string) (map[string]string, error)) *fetcher {
 	d := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	guarded := *d
+	guarded.Control = publicOnly
 	if c.YTSourceIP != "" {
 		d.LocalAddr = &net.TCPAddr{IP: net.ParseIP(c.YTSourceIP)}
 	}
+	return &fetcher{client: httpClient(d), direct: httpClient(&guarded), links: links, allowed: isVideoServer,
+		hosts: map[string]*hostStat{}, dead: map[string]time.Time{}}
+}
+
+// publicOnly проверяет адрес в момент соединения: ссылка могла увести на
+// внутренний адрес переадресацией или подменой DNS уже после проверки.
+func publicOnly(_, address string, _ syscall.RawConn) error {
+	ap, err := netip.ParseAddrPort(address)
+	if err != nil || !isPublicIP(ap.Addr()) {
+		return errors.New("внутренний адрес")
+	}
+	return nil
+}
+
+func httpClient(d *net.Dialer) *http.Client {
 	tr := &http.Transport{
 		// Только IPv4: ссылка привязана к адресу, с которого получена, а
 		// исполнители ходят по IPv4. Прокси окружения не касаются.
 		DialContext:           func(ctx context.Context, _, addr string) (net.Conn, error) { return d.DialContext(ctx, "tcp4", addr) },
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: 10 * time.Second,
-		MaxIdleConnsPerHost:   2 * workersBig,
+		MaxIdleConnsPerHost:   workersFar,
 		IdleConnTimeout:       time.Minute,
 		DisableCompression:    true,
 		// HTTP/2 собрал бы все куски в одно соединение — а скорость даёт
@@ -92,8 +120,7 @@ func newFetcher(c *Config, links func(ctx context.Context, page string) (map[str
 		Protocols: new(http.Protocols),
 	}
 	tr.Protocols.SetHTTP1(true)
-	return &fetcher{client: &http.Client{Transport: tr}, links: links, allowed: isVideoServer,
-		hosts: map[string]*hostStat{}, dead: map[string]time.Time{}}
+	return &http.Client{Transport: tr}
 }
 
 func isVideoServer(raw string) bool {
@@ -194,7 +221,7 @@ func (f *fetcher) linkRefused(ctx context.Context, t trackSpec) bool {
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	at := t.Size / 10 * 6
-	r, err := f.request(ctx, t.URL, t.Headers, at, at)
+	r, err := f.request(ctx, t, t.URL, at, at)
 	if err != nil {
 		return false
 	}
@@ -207,18 +234,49 @@ func (f *fetcher) linkRefused(ctx context.Context, t trackSpec) bool {
 	return true
 }
 
-func (f *fetcher) request(ctx context.Context, link string, headers map[string]string, from, to int64) (*http.Response, error) {
+func (f *fetcher) request(ctx context.Context, t trackSpec, link string, from, to int64) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
 	if err != nil {
 		return nil, err
 	}
-	for k, v := range headers {
+	for k, v := range t.Headers {
 		if !strings.EqualFold(k, "Accept-Encoding") {
 			req.Header.Set(k, v)
 		}
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", from, to))
+	if t.Direct {
+		req.Header.Set("Accept-Encoding", "identity")
+		return f.direct.Do(req)
+	}
 	return f.client.Do(req)
+}
+
+var totalRe = regexp.MustCompile(`^bytes \d+-\d+/(\d+)$`)
+
+// directSize — размер файла, если сайт отдаёт его кусками.
+func (f *fetcher) directSize(ctx context.Context, t trackSpec) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	r, err := f.request(ctx, t, t.URL, 0, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer r.Body.Close()
+	m := totalRe.FindStringSubmatch(r.Header.Get("Content-Range"))
+	if r.StatusCode != http.StatusPartialContent || m == nil {
+		return 0, fmt.Errorf("куски не отдаёт (HTTP %d)", r.StatusCode)
+	}
+	return strconv.ParseInt(m[1], 10, 64)
+}
+
+func directWorkers(host string) int {
+	for _, far := range []string{".okcdn.ru", ".mycdn.me", ".vkuser.net", ".userapi.com"} {
+		if strings.HasSuffix(host, far) {
+			return workersFar
+		}
+	}
+	return workersSite
 }
 
 // --- задача: несколько дорожек одного ролика ---
@@ -257,13 +315,17 @@ var (
 func (f *fetcher) newJob(page string) *fetchJob { return &fetchJob{f: f, page: page} }
 
 func (j *fetchJob) add(s trackSpec, file *os.File, demand bool) (*track, error) {
-	if s.Size <= 0 || !j.f.allowed(s.URL) {
+	if s.Size <= 0 || (!s.Direct && !j.f.allowed(s.URL)) {
 		return nil, fmt.Errorf("дорожка %s: не файл видеосервера", s.Format)
 	}
 	t := &track{job: j, spec: s, file: file, chunk: chunkSmall, workers: workersSmall, kick: make(chan struct{}),
 		inflight: map[int]*pending{}, demand: demand}
 	if s.Size >= bigFile {
 		t.chunk, t.workers = chunkBig, workersBig
+	}
+	if s.Direct {
+		t.workers = directWorkers(urlHost(s.URL))
+		t.chunk = 2 << 20
 	}
 	if demand {
 		// Отрезок читают подряд и ждут именно следующий кусок: куски
@@ -335,6 +397,19 @@ func (j *fetchJob) count(ok bool) {
 	}
 }
 
+// whole — все дорожки скачаны до последнего байта.
+func (j *fetchJob) whole() bool {
+	for _, t := range j.tracks {
+		t.mu.Lock()
+		ok := t.err == nil && t.doneN == t.n
+		t.mu.Unlock()
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // received — скачано байт по всем дорожкам, вместе с начатыми кусками.
 func (j *fetchJob) received() int64 {
 	var n int64
@@ -373,6 +448,7 @@ type track struct {
 	want     map[int]int // по запросу: кусок → сколько читателей ждут
 	sources  []*source
 	seq      int
+	streak   int // неудач подряд по всей дорожке
 	err      error
 }
 
@@ -611,6 +687,9 @@ func (t *track) connection(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		if err != nil {
+			t.failed(err)
+		}
 		switch {
 		case err == nil:
 			pause = 0
@@ -630,6 +709,16 @@ func (t *track) connection(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		}
+	}
+}
+
+// failed считает неудачи подряд. Чужой сайт, который только отказывает, долго
+// не мучаем: файл возьмёт штатный загрузчик.
+func (t *track) failed(err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.streak++; t.spec.Direct && t.streak >= directStreak {
+		t.failLocked(err)
 	}
 }
 
@@ -679,7 +768,7 @@ func (t *track) get(ctx context.Context, w *work) (err error) {
 	}()
 
 	start := time.Now()
-	r, err := t.job.f.request(ctx, link, t.spec.Headers, from, to)
+	r, err := t.job.f.request(ctx, t.spec, link, from, to)
 	if err != nil {
 		t.lost(s, c)
 		return err
@@ -687,6 +776,11 @@ func (t *track) get(ctx context.Context, w *work) (err error) {
 	defer r.Body.Close()
 	switch r.StatusCode {
 	case http.StatusPartialContent:
+		if m := totalRe.FindStringSubmatch(r.Header.Get("Content-Range")); t.spec.Direct &&
+			(m == nil || m[1] != strconv.FormatInt(t.spec.Size, 10)) {
+			t.fail(errors.New("файл на сайте изменился во время загрузки"))
+			return errors.New("другой файл")
+		}
 	case http.StatusOK:
 		// Сервер не понял Range: тело начинается с нуля.
 		if from != 0 {
@@ -739,6 +833,7 @@ func (t *track) get(ctx context.Context, w *work) (err error) {
 		t.doneN++
 		t.doneB += end - from
 	}
+	t.streak = 0
 	if c != 0 { // начало файла отдают и негодные ссылки
 		s.refused = 0
 	}

@@ -1079,12 +1079,12 @@ function renderTask(t) {
     if (t.speed) parts.push(fmtBytes(t.speed) + "/s");
     if (t.eta) parts.push("осталось " + fmtDur(t.eta));
     status.textContent = parts.join(" · ");
-  } else if (t.status === "processing" && t.phase === "tv" && t.percent > 0) {
-    // Перекодирование для ТВ идёт минуты: показываем, сколько сделано.
+  } else if (t.status === "processing" && (t.phase === "tv" || t.phase === "audio") && t.percent > 0) {
+    // Перекодирование бывает долгим: показываем, сколько сделано.
     bar.dataset.state = "downloading";
     fill.style.setProperty("--value", t.percent + "%");
     bar.setAttribute("aria-valuenow", String(Math.round(t.percent)));
-    status.textContent = "Готовим для ТВ · " + t.percent + "%"
+    status.textContent = (t.phase === "tv" ? "Готовим для ТВ · " : "Кодируем звук · ") + t.percent + "%"
       + (t.eta ? " · осталось " + fmtDur(t.eta) : "");
   } else if (t.status === "processing") {
     bar.dataset.state = "indeterminate";

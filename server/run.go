@@ -139,8 +139,10 @@ loop:
 				continue
 			}
 			m.mu.Lock()
-			if t.dlEnd.After(last) {
-				last = t.dlEnd // качает сервер — исполнитель молчит законно
+			for _, at := range []time.Time{t.dlEnd, t.worked} {
+				if at.After(last) {
+					last = at // работает сервер — исполнитель молчит законно
+				}
 			}
 			limit := c.StallSec
 			if t.Status == "processing" {
@@ -240,3 +242,5 @@ func (t *Task) noteBytes(at time.Time) {
 	}
 	t.dlEnd = at
 }
+
+func (t *Task) noteWork(at time.Time) { t.worked = at }

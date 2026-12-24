@@ -401,7 +401,7 @@ class Job:
         gofetch.install(self._server)
         pp = gofetch.FetchPP(ydl, self._server, (self.info or {}).get("duration"),
                              on_fallback=lambda: setattr(self, "trim_after", True),
-                             on_start=self.note_title)
+                             on_start=self.note_title, sections=self.yt_clip)
         ydl.add_post_processor(pp, when="before_dl")
         return pp
 

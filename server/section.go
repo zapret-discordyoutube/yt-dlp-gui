@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"log"
 	"net"
 	"net/http"
@@ -42,6 +40,32 @@ type section struct {
 	wg     sync.WaitGroup
 }
 
+// share открывает уже идущую загрузку для чтения по локальным ссылкам: ffmpeg
+// склеивает дорожки, пока они качаются, и ждёт только недостающих кусков.
+func (s *sections) share(ctx context.Context, job *fetchJob) (*section, []string, error) {
+	addr, err := s.listen()
+	if err != nil {
+		return nil, nil, err
+	}
+	sec := &section{id: newID(), job: job}
+	sec.ctx, sec.cancel = context.WithCancel(ctx)
+	var urls []string
+	for i, t := range job.tracks {
+		// Свой дескриптор: загрузчик закроет свой, как только докачает.
+		f, err := os.Open(t.file.Name())
+		if err != nil {
+			sec.close()
+			return nil, nil, err
+		}
+		sec.files = append(sec.files, f)
+		urls = append(urls, "http://"+addr+"/"+sec.id+"/"+strconv.Itoa(i))
+	}
+	s.mu.Lock()
+	s.byID[sec.id] = sec
+	s.mu.Unlock()
+	return sec, urls, nil
+}
+
 // listen — один локальный порт на все отрезки; открывается при первом.
 func (s *sections) listen() (string, error) {
 	s.mu.Lock()
@@ -63,11 +87,7 @@ func (s *sections) open(ctx context.Context, f *fetcher, page string, tracks []t
 	if err != nil {
 		return nil, nil, err
 	}
-	token := make([]byte, 16)
-	if _, err := rand.Read(token); err != nil {
-		return nil, nil, err
-	}
-	sec := &section{id: hex.EncodeToString(token), job: f.newJob(page), clip: clip}
+	sec := &section{id: newID(), job: f.newJob(page), clip: clip}
 	sec.ctx, sec.cancel = context.WithCancel(ctx)
 	var urls []string
 	for i, spec := range tracks {
@@ -184,7 +204,7 @@ func (sec *section) stream(ctx context.Context, w http.ResponseWriter, n int, t 
 	if n < len(sec.clip) && sec.clip[n] > 0 {
 		softEnd = int((from+int64(float64(sec.clip[n])*clipSlack))/t.chunk) + 1
 	}
-	mine := map[int]bool{}
+	mine := map[int]bool{} // куски, которые попросили мы (только по запросу)
 	defer func() {
 		t.mu.Lock()
 		for c := range mine {
@@ -202,18 +222,20 @@ func (sec *section) stream(ctx context.Context, w http.ResponseWriter, n int, t 
 		}
 		t.mu.Lock()
 		for i := c; i <= min(lastChunk, c+span-1); i++ {
-			if !mine[i] && !t.done[i] {
+			if t.demand && !mine[i] && !t.done[i] {
 				mine[i] = true
 				t.want[i]++
 			}
 		}
-		t.wakeLocked()
+		if t.demand {
+			t.wakeLocked()
+		}
 		t.mu.Unlock()
 		if !t.waitChunk(ctx, sec.ctx, c) {
 			panic(http.ErrAbortHandler) // оборвать ответ: ffmpeg узнает сразу
 		}
 		for end := min(to+1, int64(c+1)*t.chunk); pos < end; {
-			k, err := t.file.ReadAt(buf[:min(int64(len(buf)), end-pos)], pos)
+			k, err := sec.files[n].ReadAt(buf[:min(int64(len(buf)), end-pos)], pos)
 			if k == 0 {
 				log.Printf("подложка отрезка: %v", err)
 				panic(http.ErrAbortHandler)

@@ -72,6 +72,7 @@ type Task struct {
 	spawned    time.Time
 	firstByte  time.Time
 	dlEnd      time.Time
+	worked     time.Time // сервер работает над задачей, хотя исполнитель молчит
 	cancelled  cancelReason
 	cancelCh   chan struct{}
 	changed    chan struct{} // закрывается и заменяется при каждом изменении

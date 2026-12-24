@@ -14,25 +14,25 @@ type Config struct {
 	BaseDir, DownloadDir, DataDir, Python string
 	Bind                                  []string
 
-	MaxConcurrent, QueueMax, TasksMax                int
-	StallSec, ProcessingTimeoutSec, CancelGraceSec   int
-	MaxFilesizeMB, PlaylistMax, MaxDurationSec       int
-	DiskQuotaMB, MinFreeDiskMB, EvictMinAgeSec       int
-	DeleteAfterServe                                 bool
-	ServedGraceSec, JanitorIntervalSec               int
-	FileTTLMinutes, TaskTTLMinutes, StuckTaskSec     int
-	RateWindowSec, RateMaxInfo, RateMaxDownload      int
-	TrustProxy                                       bool
-	SSEMaxSeconds                                    int
-	FeedEnabled                                      bool
-	FeedPageSize                                     int
-	EventRetentionDays, FeedRetentionDays            int
-	DailyRetentionDays, PerfRetentionDays            int
-	YTSourceIP, Proxy, EgressProxy                   string
-	YTReachCheck                                     bool
-	LinksURL                                         string
-	WarmJobs, ProbeWorkers, ProbeRecycle, TVParallel int
-	VAAPIDevice                                      string
+	MaxConcurrent, QueueMax, TasksMax                            int
+	StallSec, ProcessingTimeoutSec, CancelGraceSec               int
+	MaxFilesizeMB, PlaylistMax, MaxDurationSec                   int
+	DiskQuotaMB, MinFreeDiskMB, EvictMinAgeSec                   int
+	DeleteAfterServe                                             bool
+	ServedGraceSec, JanitorIntervalSec                           int
+	FileTTLMinutes, TaskTTLMinutes, StuckTaskSec                 int
+	RateWindowSec, RateMaxInfo, RateMaxDownload                  int
+	TrustProxy                                                   bool
+	SSEMaxSeconds                                                int
+	FeedEnabled                                                  bool
+	FeedPageSize                                                 int
+	EventRetentionDays, FeedRetentionDays                        int
+	DailyRetentionDays, PerfRetentionDays                        int
+	YTSourceIP, Proxy, EgressProxy                               string
+	YTReachCheck                                                 bool
+	LinksURL                                                     string
+	WarmJobs, ProbeWorkers, ProbeRecycle, TVParallel, MP3Workers int
+	VAAPIDevice                                                  string
 }
 
 func envStr(k, d string) string {
@@ -126,6 +126,8 @@ func loadConfig() *Config {
 		// один, и больше задач его не ускорят. Отдавать лишние процессору
 		// пробовали: он отбирал ядра у чтения исходников, и партия шла дольше.
 		TVParallel: envInt("YTG_TV_PARALLEL", 2),
+		// Ядер на кодирование MP3 (mp3.go); 1 — одним потоком, как в yt-dlp.
+		MP3Workers: envInt("YTG_MP3_WORKERS", 8),
 		// Видеоядро для «для ТВ». Пусто — всегда процессор (libx264).
 		VAAPIDevice: envStr("YTG_VAAPI_DEVICE", "/dev/dri/renderD128"),
 	}

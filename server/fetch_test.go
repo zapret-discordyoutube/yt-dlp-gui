@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -48,6 +50,7 @@ func newVideoServer(t *testing.T, rule func(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		w.Header().Set("Content-Length", strconv.FormatInt(to-from+1, 10))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", from, to, len(videoData)))
 		w.WriteHeader(http.StatusPartialContent)
 		_, _ = w.Write(videoData[from : to+1])
 	}))
@@ -398,3 +401,156 @@ func TestFetchPanicStaysInsideTheTrack(t *testing.T) {
 		t.Error("сбой не замечен")
 	}
 }
+
+// Файл чужого сайта: размер узнаём сами; сайт без кусков, внутренний адрес и
+// подменённый на ходу файл — отказ, а не зависание и не порча.
+func TestDirectFiles(t *testing.T) {
+	v := newVideoServer(t, nil)
+	f, _ := testFetcher(t, nil)
+	s := trackSpec{Format: "1", URL: v.URL, Direct: true}
+	if _, err := f.directSize(ctx10(t), s); err == nil || !strings.Contains(err.Error(), "внутренний адрес") {
+		t.Errorf("ссылка на внутренний адрес: %v", err)
+	}
+	f.direct = f.client // дальше сервер теста — на петле
+	size, err := f.directSize(ctx10(t), s)
+	if err != nil || size != int64(len(videoData)) {
+		t.Fatalf("размер %d, %v", size, err)
+	}
+	s.Size = size
+	noErrors(t, fetchAll(t, ctx10(t), f, s))
+
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(videoData) }))
+	defer plain.Close()
+	if _, err := f.directSize(ctx10(t), trackSpec{URL: plain.URL, Direct: true}); err == nil {
+		t.Error("сайт без кусков принят")
+	}
+	changed := newVideoServer(t, func(w http.ResponseWriter, _ *http.Request, _, from int64) bool {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/999", from, from))
+		w.WriteHeader(http.StatusPartialContent)
+		return true
+	})
+	s.URL = changed.URL
+	if errs := fetchAll(t, ctx10(t), f, s); errs[0] == nil {
+		t.Error("подменённый файл принят")
+	}
+	refusing := newVideoServer(t, func(w http.ResponseWriter, _ *http.Request, _, _ int64) bool {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return true
+	})
+	s.URL = refusing.URL
+	if errs := fetchAll(t, ctx10(t), f, s); errs[0] == nil || refusing.requests.Load() > 60 {
+		t.Errorf("отказывающий сайт: %v, запросов %d", errs[0], refusing.requests.Load())
+	}
+}
+
+func TestDialGuard(t *testing.T) {
+	for addr, ok := range map[string]bool{"8.8.8.8:443": true, "127.0.0.1:80": false, "10.1.2.3:443": false,
+		"169.254.169.254:80": false, "[::1]:80": false, "мусор": false} {
+		if (publicOnly("tcp4", addr, nil) == nil) != ok {
+			t.Errorf("%s: доступ %v", addr, !ok)
+		}
+	}
+}
+
+// Склейка на ходу: годный файл — только если обе дорожки целы; ответ о склейке
+// приходит всегда, даже когда ни одну дорожку сервер не взял.
+func TestMergeOnTheFly(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("нужен ffmpeg")
+	}
+	dir := t.TempDir()
+	make := func(name string, args ...string) []byte {
+		p := filepath.Join(dir, name)
+		if out, err := exec.Command("ffmpeg", append(append([]string{"-v", "error", "-y"}, args...), p)...).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		b, _ := os.ReadFile(p)
+		return b
+	}
+	video := make("v.mp4", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=20", "-c:v", "libx264", "-preset", "ultrafast", "-qp", "12", "-movflags", "+faststart")
+	audio := make("a.m4a", "-f", "lavfi", "-i", "sine=duration=20", "-c:a", "aac", "-movflags", "+faststart")
+	var broken atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := video
+		if r.URL.Path == "/a" {
+			b = audio
+		}
+		if broken.Load() && r.URL.Path == "/v" && !strings.HasPrefix(r.Header.Get("Range"), "bytes=0-") {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(b))
+	}))
+	defer srv.Close()
+
+	run := func(direct bool, minSize int) (replies []fetchReply, m *Manager) {
+		c := testConfig(t)
+		c.DownloadDir = t.TempDir()
+		m = newManager(c, nil, newInfoCache())
+		f, _ := testFetcher(t, nil)
+		f.direct = f.client
+		m.fetch = f
+		task := newTask(taskSpec{ID: newID(), CreatedAt: now()})
+		task.Status = "preparing"
+		var mu sync.Mutex
+		var out bytes.Buffer
+		j := m.newJobFetches(task, writerFunc(func(b []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return out.Write(b) }))
+		q := fetchRequest{Batch: 1, Merge: "mp4", Tracks: []trackSpec{
+			{Format: "v", URL: srv.URL + "/v", Size: int64(len(video)), Direct: direct},
+			{Format: "a", URL: srv.URL + "/a", Size: int64(len(audio))}}}
+		if minSize > 0 {
+			q.Tracks[0].URL, q.Tracks[1].Direct = srv.URL+"/a", true // обе — слишком малы для нас
+		}
+		j.handle(jobEvent{Ev: "fetch", fetchRequest: q})
+		for end := time.Now().Add(40 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			mu.Lock()
+			n := bytes.Count(out.Bytes(), []byte("\n"))
+			mu.Unlock()
+			if n == 3 {
+				break
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, l := range bytes.Split(bytes.TrimSpace(out.Bytes()), []byte("\n")) {
+			var r fetchReply
+			if err := json.Unmarshal(l, &r); err != nil {
+				t.Fatal(err)
+			}
+			replies = append(replies, r)
+		}
+		if len(replies) != 3 {
+			t.Fatalf("ответов %d: %s", len(replies), out.Bytes())
+		}
+		return replies, m
+	}
+	merged := func(rs []fetchReply) string {
+		for _, r := range rs {
+			if r.Merged != nil {
+				return *r.Merged
+			}
+		}
+		t.Fatal("нет ответа о склейке")
+		return ""
+	}
+	rs, m := run(false, 0)
+	name := merged(rs)
+	if name == "" {
+		t.Fatal("склейка не вышла")
+	}
+	out, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "stream=codec_name:format=duration", "-of", "compact", filepath.Join(m.c.DownloadDir, name)).Output()
+	if s := string(out); err != nil || !strings.Contains(s, "h264") || !strings.Contains(s, "aac") || !strings.Contains(s, "duration=20.0") {
+		t.Errorf("склеено: %s %v", s, err)
+	}
+	if rs, _ = run(true, 1); merged(rs) != "" {
+		t.Error("склейка без дорожек")
+	}
+	broken.Store(true)
+	if rs, _ = run(true, 0); merged(rs) != "" {
+		t.Error("неполный файл выдан за готовый")
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
