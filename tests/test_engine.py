@@ -34,7 +34,6 @@ def test_internal_failure_does_not_leak_the_link(monkeypatch, capsys):
 
 def test_task_proxy_uses_egress_only_when_asked(monkeypatch):
     monkeypatch.setattr(config, "EGRESS_PROXY", "socks5h://127.0.0.1:1")
-    monkeypatch.setattr(config, "EGRESS_POOL", [])
     monkeypatch.setattr(config, "PROXY", "")
     assert dl.task_proxy("https://example.com/v", False) is None
     assert dl.task_proxy("https://example.com/v", True) == "socks5h://127.0.0.1:1"
@@ -47,17 +46,7 @@ def test_cache_keeps_different_videos_apart():
         dl._cache_key("https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=5")
 
 
-def test_refresh_replaces_only_refused_links(monkeypatch):
-    """Годный разбор не трогаем; негодный — разбираем заново, пока не годный."""
-    import racefd
-    url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
-
-    def info(ei):
-        return {"formats": [{"format_id": "137", "protocol": "https", "filesize": 1 << 26,
-                             "url": f"https://rr1---sn-x.googlevideo.com/v?ei={ei}"}]}
-    monkeypatch.setattr(racefd, "link_ok", lambda u, size, headers=None: "bad" not in u)
-    left = [info("bad2"), info("good")]
-    monkeypatch.setattr(dl, "_probe_extract", lambda u, proxy: left.pop(0))
-    assert engine.refresh(url, info("good")) is None and len(left) == 2
-    assert "ei=good" in engine.refresh(url, info("bad"))["formats"][0]["url"] and not left
-    assert engine.refresh("https://example.com/v", info("bad")) is None
+def test_info_op_returns_only_the_extraction(monkeypatch, fake_info):
+    monkeypatch.setattr(dl, "_probe_extract", lambda url, proxy: dict(fake_info))
+    r = engine.handle({"id": 3, "op": "info", "url": "https://example.com/v"})
+    assert r["ok"] and r["info"]["formats"] and "result" not in r

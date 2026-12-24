@@ -109,7 +109,7 @@ func (s *Stats) perfReport(hours int) error {
 		fmt.Printf("  всего на задачу: медиана %s с, 90%% %s с; очередь 90%% %s с\n",
 			pct(rs, .5, true, total, 1000), pct(rs, .9, true, total, 1000),
 			pct(rs, .9, false, func(r row) *int64 { return r.queue }, 1000))
-		if strings.HasSuffix(k, "[racefd]") {
+		if strings.HasSuffix(k, "[racefd]") || strings.HasSuffix(k, "[go]") {
 			fmt.Printf("  смена сервера: %d раз, непробившихся соединений %d%%, через egress: %d загрузок\n",
 				switches, fail*100/max(1, ok+fail), via)
 		}

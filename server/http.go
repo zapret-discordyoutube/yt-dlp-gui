@@ -38,17 +38,19 @@ type server struct {
 	index, statsPage string
 	flightMu         sync.Mutex
 	flight           map[string]*flight
-	// probe — подмена для тестов.
+	// probe и info — подмена для тестов.
 	probe func(ctx context.Context, url string) (*probeReply, error)
+	info  func(ctx context.Context, url string) (json.RawMessage, error)
 }
 
 func newServer(c *Config) *server {
 	cache := newInfoCache()
-	s := &server{c: c, cache: cache, stats: openStats(c), probers: newProbers(c, cache.refresh),
+	s := &server{c: c, cache: cache, stats: openStats(c), probers: newProbers(c),
 		git: &gitLink{host: gitFallback}, reach: newYTReach(c), limits: newRateLimiter(c),
 		closing: make(chan struct{}), flight: map[string]*flight{}}
-	s.probe = s.probers.probe
+	s.probe, s.info = s.probers.probe, s.probers.info
 	s.m = newManager(c, newJobPool(c), cache)
+	s.m.fetch = newFetcher(c, s.freshLinks)
 	s.m.onComplete = s.taskDone
 	s.index, s.statsPage = s.loadPage("index.html"), s.loadPage("stats.html")
 	return s
@@ -350,6 +352,7 @@ func (s *server) doProbe(ctx context.Context, link string) (*cachedProbe, error)
 	// тоже отдаётся из списка заново.
 	if len(p.Info) > 0 || p.Multi != nil {
 		s.cache.put(p, link, brief.WebpageURL)
+		go s.verifyLinks(link, p)
 	}
 	return p, nil
 }

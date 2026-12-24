@@ -142,8 +142,6 @@ type multiPost struct {
 type probeReply struct {
 	ID        uint64          `json:"id"`
 	Hello     bool            `json:"hello"`
-	Refresh   bool            `json:"refresh"` // вдогонку: свежие ссылки для URL
-	URL       string          `json:"url"`
 	Version   string          `json:"version"`
 	OK        bool            `json:"ok"`
 	Kind      string          `json:"kind"`
@@ -176,11 +174,10 @@ type probers struct {
 	next    atomic.Uint64
 	ids     atomic.Uint64
 	version atomic.Value
-	refresh func(url string, info json.RawMessage)
 }
 
-func newProbers(c *Config, refresh func(url string, info json.RawMessage)) *probers {
-	p := &probers{c: c, refresh: refresh}
+func newProbers(c *Config) *probers {
+	p := &probers{c: c}
 	p.version.Store("")
 	for range c.ProbeWorkers {
 		w := &probeWorker{c: c}
@@ -230,10 +227,6 @@ func (w *probeWorker) read(p *probers, proc *pyProc, wait map[uint64]chan *probe
 			p.version.Store(m.Version)
 			continue
 		}
-		if m.Refresh {
-			p.refresh(m.URL, m.Info)
-			continue
-		}
 		w.mu.Lock()
 		ch := wait[m.ID]
 		delete(wait, m.ID)
@@ -251,7 +244,7 @@ func (w *probeWorker) read(p *probers, proc *pyProc, wait map[uint64]chan *probe
 	w.mu.Unlock()
 }
 
-func (w *probeWorker) ask(ctx context.Context, p *probers, url string) (*probeReply, error) {
+func (w *probeWorker) ask(ctx context.Context, p *probers, op, url string) (*probeReply, error) {
 	id := p.ids.Add(1)
 	ch := make(chan *probeReply, 1)
 	w.mu.Lock()
@@ -262,7 +255,7 @@ func (w *probeWorker) ask(ctx context.Context, p *probers, url string) (*probeRe
 	wait := w.wait
 	wait[id] = ch
 	w.used++
-	line, _ := json.Marshal(map[string]any{"id": id, "op": "probe", "url": url})
+	line, _ := json.Marshal(map[string]any{"id": id, "op": op, "url": url})
 	_, err := w.proc.stdin.Write(append(line, '\n'))
 	if err != nil {
 		delete(wait, id)
@@ -285,12 +278,25 @@ func (w *probeWorker) ask(ctx context.Context, p *probers, url string) (*probeRe
 }
 
 func (p *probers) probe(ctx context.Context, url string) (*probeReply, error) {
+	return p.ask(ctx, "probe", url)
+}
+
+// info — новый разбор ролика ради свежих ссылок на файлы.
+func (p *probers) info(ctx context.Context, url string) (json.RawMessage, error) {
+	m, err := p.ask(ctx, "info", url)
+	if err != nil {
+		return nil, err
+	}
+	return m.Info, nil
+}
+
+func (p *probers) ask(ctx context.Context, op, url string) (*probeReply, error) {
 	var m *probeReply
 	var err error
 	// Процесс мог умереть вместе с чужим запросом — одна повторная попытка.
 	for range 2 {
 		w := p.workers[p.next.Add(1)%uint64(len(p.workers))]
-		if m, err = w.ask(ctx, p, url); !errors.Is(err, errProbeGone) {
+		if m, err = w.ask(ctx, p, op, url); !errors.Is(err, errProbeGone) {
 			break
 		}
 	}

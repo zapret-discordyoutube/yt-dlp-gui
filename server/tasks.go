@@ -68,6 +68,7 @@ type Task struct {
 	ServedAt    float64
 
 	metrics    map[string]any
+	net        map[string]int64 // счётчики своего загрузчика (jobfetch.go)
 	spawned    time.Time
 	firstByte  time.Time
 	dlEnd      time.Time
@@ -114,6 +115,7 @@ func (t *Task) public() publicTask {
 func (t *Task) copied() Task {
 	c := *t
 	c.metrics = maps.Clone(t.metrics)
+	c.net = nil
 	return c
 }
 
@@ -124,6 +126,8 @@ type Manager struct {
 	c          *Config
 	jobs       *jobPool
 	cache      *infoCache
+	fetch      *fetcher
+	sections   sections
 	onComplete func(t Task) // копия завершённой задачи — для счётчиков
 
 	mu          sync.Mutex
@@ -138,6 +142,8 @@ type Manager struct {
 	stop    chan struct{}
 	tvSlots chan struct{}
 }
+
+var timeNow = time.Now
 
 func now() float64 { return float64(time.Now().UnixMicro()) / 1e6 }
 
@@ -325,6 +331,12 @@ func (m *Manager) finish(t *Task, r jobResult) {
 	m.mu.Lock()
 	for k, v := range r.Metrics {
 		t.metrics[k] = v
+	}
+	if t.net != nil {
+		t.metrics["engine"] = "go"
+		for k, v := range t.net {
+			t.metrics[k] = v
+		}
 	}
 	if t.Playlist > 0 && r.PlDone != nil {
 		t.Label += " · скачано " + itoa(*r.PlDone) + " из " + itoa(t.Playlist)

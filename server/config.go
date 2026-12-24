@@ -28,7 +28,7 @@ type Config struct {
 	FeedPageSize                                     int
 	EventRetentionDays, FeedRetentionDays            int
 	DailyRetentionDays, PerfRetentionDays            int
-	YTSourceIP, Proxy, EgressProxy, EgressPool       string
+	YTSourceIP, Proxy, EgressProxy                   string
 	YTReachCheck                                     bool
 	LinksURL                                         string
 	WarmJobs, ProbeWorkers, ProbeRecycle, TVParallel int
@@ -112,7 +112,6 @@ func loadConfig() *Config {
 		YTSourceIP:   envStr("YTG_YT_SOURCE_IP", ""),
 		Proxy:        envStr("YTG_PROXY", ""),
 		EgressProxy:  envStr("YTG_EGRESS_PROXY", ""),
-		EgressPool:   envStr("YTG_EGRESS_POOL", ""),
 		YTReachCheck: envBool("YTG_YT_REACH_CHECK", true),
 		LinksURL:     envStr("YTG_LINKS_URL", "https://wiki3.zapret.moe/_sites/links.json"),
 

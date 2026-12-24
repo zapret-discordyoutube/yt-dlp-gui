@@ -20,6 +20,7 @@ type jobEvent struct {
 	Speed   *float64 `json:"speed"`
 	ETA     *float64 `json:"eta"`
 	jobResult
+	fetchRequest
 }
 
 type jobResult struct {
@@ -91,8 +92,11 @@ func (m *Manager) follow(t *Task, proc *pyProc, line []byte) (res jobResult, sil
 			}
 		}
 	}()
-	go func() {
-		_, _ = proc.stdin.Write(line)
+	go func() { _, _ = proc.stdin.Write(line) }()
+	// Во время задачи исполнитель просит качать дорожки и ждёт ответа в stdin.
+	fetches := m.newJobFetches(t, proc.stdin)
+	defer func() {
+		fetches.close()
 		proc.stdin.Close()
 	}()
 
@@ -111,6 +115,9 @@ loop:
 				break loop
 			}
 			talked, last = true, time.Now()
+			if fetches.handle(ev) {
+				continue
+			}
 			if r := m.apply(t, ev); r != nil {
 				result = r
 			}
@@ -132,6 +139,9 @@ loop:
 				continue
 			}
 			m.mu.Lock()
+			if t.dlEnd.After(last) {
+				last = t.dlEnd // качает сервер — исполнитель молчит законно
+			}
 			limit := c.StallSec
 			if t.Status == "processing" {
 				// Пока идёт склейка, событий нет законно.

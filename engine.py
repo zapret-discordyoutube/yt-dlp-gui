@@ -8,8 +8,7 @@
 загрузки или null>, "video_size", "portrait", "multi"} либо
 {"id", "ok": false, "kind": "value" | "download" | "internal", "error"}.
 
-Вдогонку может прийти {"refresh": true, "url", "info"}: ссылки разбора оказались
-негодными (см. racefd.link_ok), вот свежие. Ответ странице проверки не ждёт.
+Запрос с "op": "info" — разбор без ответа для страницы, только ради ссылок.
 """
 from __future__ import annotations
 
@@ -21,8 +20,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import yt_dlp
 
+import config
 import downloader as dl
-import racefd
 
 THREADS = int(os.environ.get("YTG_PROBE_THREADS", "16"))
 
@@ -43,25 +42,15 @@ def probe(url: str) -> dict:
     }
 
 
-def refresh(url: str, info: dict | None) -> dict | None:
-    """Свежий разбор, если по ссылкам этого YouTube не отдаёт файл целиком."""
-    if not info or not dl.is_youtube(url):
-        return None
-    for attempt in range(3):
-        files = [f for f in info.get("formats") or [] if racefd.suitable(f, {})]
-        f = max(files, key=lambda f: racefd._size_of(f) or 0, default=None)
-        if f is None or racefd.link_ok(f["url"], racefd._size_of(f), f.get("http_headers")):
-            return info if attempt else None
-        try:
-            info = dl.unselected_info(dl._probe_extract(url, None))
-        except yt_dlp.utils.DownloadError:
-            return None
-    return None
+def fresh_info(url: str) -> dict:
+    """Новый разбор ролика ради свежих ссылок (просит server/ytlinks.go)."""
+    return {"info": dl.unselected_info(dl._probe_extract(url, config.PROXY or None))}
 
 
 def handle(req: dict) -> dict:
     try:
-        return {"id": req.get("id"), "ok": True, **probe(req["url"])}
+        return {"id": req.get("id"), "ok": True,
+                **(fresh_info if req.get("op") == "info" else probe)(req["url"])}
     except ValueError as e:
         return {"id": req.get("id"), "ok": False, "kind": "value", "error": str(e)}
     except yt_dlp.utils.DownloadError as e:
@@ -88,21 +77,11 @@ def main() -> int:
 
     def work(req: dict) -> None:
         try:
-            reply = handle(req)
-            send(reply)
+            send(handle(req))
         except (BrokenPipeError, ValueError):
-            return
+            pass
         except TypeError:                        # разбор не сериализуется
             send({"id": req.get("id"), "ok": False, "kind": "internal", "error": ""})
-            return
-        try:
-            if reply["ok"] and not reply["result"].get("via_egress"):
-                fresh = refresh(req["url"], reply.get("info"))
-                if fresh:
-                    send({"refresh": True, "url": req["url"], "info": fresh})
-        except Exception as e:                   # noqa: BLE001 — забота, не обязанность
-            print(f"[probe] проверка ссылок не удалась: {type(e).__name__}",
-                  file=sys.stderr, flush=True)
 
     send({"hello": True, "version": yt_dlp.version.__version__})
     with ThreadPoolExecutor(THREADS) as pool:

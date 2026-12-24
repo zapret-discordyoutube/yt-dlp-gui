@@ -30,6 +30,15 @@ if "live" in url:
     save("ts"); signal.signal(signal.SIGTERM, term)
 say(ev="status", status="downloading")
 say(ev="progress", percent=50.0, speed=1000.0, eta=3, total=1000)
+if "tracks" in url:
+    ask = dict(ev="fetch", batch=1, page=url, max_bytes=int(os.environ.get("YTG_TEST_MAX", "0")),
+               tracks=[dict(format_id=i, url=os.environ["YTG_TEST_VIDEO"] + "/" + i, size=int(os.environ["YTG_TEST_SIZE"]), headers={}) for i in "va"])
+    say(**ask)
+    got = [json.loads(sys.stdin.readline()) for _ in "va"]
+    if not all(g["ok"] for g in got):
+        say(ev="done", status="error", error="отказ " + got[0].get("fatal", "")); sys.exit()
+    parts = [open(os.path.join(d, g["path"]), "rb").read() for g in got]
+    save(data=parts[0]); say(ev="done", status="finished", filename=tid + ".mp4", metrics={"engine": "ytdlp"}); sys.exit()
 if "slow" in url or "live" in url:
     save("mp4.part"); time.sleep(60)
 if "crash" in url: os._exit(3)
@@ -543,5 +552,63 @@ func TestStuckTasks(t *testing.T) {
 	}
 	if e := waitFor(t, s, slow.ID, "finished", "error"); e.Status != "error" {
 		t.Errorf("зависшая задача: %+v", e)
+	}
+}
+
+// Вся цепочка: исполнитель просит дорожки, сервер их качает, ведёт прогресс и
+// считает соединения; невзятые дорожки после задачи не остаются.
+func TestServerFetchesTracksForRunner(t *testing.T) {
+	v := newVideoServer(t, nil)
+	t.Setenv("YTG_TEST_VIDEO", v.URL)
+	t.Setenv("YTG_TEST_SIZE", itoa(len(videoData)))
+	s := startServer(t, testConfig(t))
+	s.m.fetch.allowed = func(string) bool { return true }
+	p := start(t, s, `{"url":"https://example.com/tracks"}`)
+	if e := waitFor(t, s, p.ID, "finished", "error"); e.Status != "finished" || *e.Filesize != int64(len(videoData)) {
+		t.Fatalf("итог %+v", e)
+	}
+	if f := files(t, s); len(f) != 1 || f[0] != p.ID+".mp4" {
+		t.Errorf("файлы: %v", f)
+	}
+	done, _ := s.m.snapshot(p.ID)
+	if done.metrics["engine"] != "go" || done.metrics["conn_ok"].(int64) < 24 {
+		t.Errorf("метрики: %v", done.metrics)
+	}
+	// Не влезает — отказ до скачивания.
+	t.Setenv("YTG_TEST_MAX", "1000")
+	s2 := startServer(t, testConfig(t))
+	s2.m.fetch.allowed = s.m.fetch.allowed
+	before := v.requests.Load()
+	p = start(t, s2, `{"url":"https://example.com/tracks"}`)
+	if e := waitFor(t, s2, p.ID, "finished", "error"); e.Error == nil || *e.Error != "отказ size" {
+		t.Errorf("предел размера: %+v", e)
+	}
+	if v.requests.Load() != before {
+		t.Error("скачивали то, что не влезает")
+	}
+}
+
+// Байты пошли и встали, а сервер только отказывает: сторож простоя обязан
+// снять задачу, хотя загрузчик ещё пытается.
+func TestStallDuringServerFetch(t *testing.T) {
+	v := newVideoServer(t, func(w http.ResponseWriter, _ *http.Request, _, from int64) bool {
+		if from < 3*chunkSmall {
+			return false
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+		return true
+	})
+	t.Setenv("YTG_TEST_VIDEO", v.URL)
+	t.Setenv("YTG_TEST_SIZE", itoa(len(videoData)))
+	c := testConfig(t)
+	c.StallSec = 2
+	s := startServer(t, c)
+	s.m.fetch.allowed = func(string) bool { return true }
+	p := start(t, s, `{"url":"https://example.com/tracks"}`)
+	if e := waitFor(t, s, p.ID, "finished", "error"); e.Error == nil || !strings.Contains(*e.Error, "перестал отдавать") {
+		t.Errorf("итог: %+v", e)
+	}
+	if f := files(t, s); len(f) != 0 {
+		t.Errorf("мусор: %v", f)
 	}
 }

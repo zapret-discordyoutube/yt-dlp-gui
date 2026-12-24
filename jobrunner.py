@@ -38,7 +38,7 @@ import yt_dlp
 
 import config
 import downloader as dl
-import racefd
+import gofetch
 
 # Порядок форматов YouTube — общий с разбором (downloader.YT_FORMAT_SORT):
 # по нему же интерфейс показывает, что выберет «Авто».
@@ -77,13 +77,13 @@ class Job:
         self.clip: tuple[float, float | None] | None = (
             (float(clip[0]), None if clip[1] is None else float(clip[1]))
             if clip else None)
-        # YouTube: отрезок качается «по запросу» (racefd.SectionPP) — только
-        # нужные байты. Если дорожки для этого не годятся (HLS), SectionPP
+        # YouTube: отрезок качается «по запросу» (gofetch.FetchPP) — только
+        # нужные байты. Если дорожки для этого не годятся (HLS), FetchPP
         # ставит trim_after: ролик качается целиком и режется потом; тогда
         # исходник меряем своим потолком, результат — общим.
         self.yt_clip: bool = bool(self.clip) and dl.is_youtube(self.url)
         self.trim_after = False
-        self._section_pp: racefd.SectionPP | None = None
+        self._server = gofetch.Server(self.emit)
         self.cancelled = False
         self.pl_done = 0
         self.error: str | None = None     # причина, если оборвал сторож
@@ -146,11 +146,6 @@ class Job:
                     self.error = "На сервере закончилось место"
                     raise yt_dlp.utils.DownloadCancelled()
 
-            # Фаза до первых байт от racefd: «подключаемся» / «в обход».
-            if d.get("ytg_phase"):
-                next_track()
-                self.emit(ev="phase", phase=d["ytg_phase"])
-                return
             st = d.get("status")
             # Плейлист: прогресс — общий по всем роликам, склейка отдельного
             # ролика «обработкой» всю задачу не объявляет.
@@ -229,7 +224,7 @@ class Job:
         parts = picked.get("requested_formats") or [picked]
         size = sum(f.get("filesize") or f.get("filesize_approx") or 0 for f in parts)
         dur = info.get("duration")
-        if racefd.partial_ok(parts, ydl.params) and dur:
+        if gofetch.partial_ok(parts, ydl.params) and dur:
             start, end = self.clip
             size = int(size * max(0.0, min(1.0, ((end or dur) - start) / dur)))
             if size > config.MAX_FILESIZE_MB * 1048576:
@@ -321,7 +316,7 @@ class Job:
         # «Премиальные» форматы (616 и т.п.) отдаются только через HLS, и
         # yt-dlp выбирал их, а фрагменты HLS идут штатным загрузчиком без
         # смены сервера — и висли на заблокированном видеосервере. Для
-        # https-форматов работает racefd. Разрешение при этом не теряется.
+        # https-форматов работает свой загрузчик (gofetch). Разрешение при этом не теряется.
         # Остальной порядок («лучшее» = битрейт видео, SDR) — см.
         # downloader.YT_FORMAT_SORT.
         if dl.is_youtube(self.url):
@@ -360,6 +355,7 @@ class Job:
         Смешанная карусель: записи-фото yt-dlp пропускает (форматов нет) —
         их качаем следом, под их номерами в карусели."""
         with yt_dlp.YoutubeDL(self.ydl_opts()) as ydl:
+            self.use_server(ydl)
             ydl.extract_info(self.url, download=True)
         if self.cancelled:
             raise yt_dlp.utils.DownloadCancelled()
@@ -393,17 +389,26 @@ class Job:
         if self.playlist:
             return self.download_playlist()
         with yt_dlp.YoutubeDL(self.ydl_opts()) as ydl:
-            if self.yt_clip:
-                self._section_pp = racefd.SectionPP(
-                    ydl, (self.info or {}).get("duration"),
-                    on_fallback=lambda: setattr(self, "trim_after", True),
-                    should_stop=lambda: self.cancelled)
-                ydl.add_post_processor(self._section_pp.pp, when="before_dl")
+            pp = self.use_server(ydl)
             try:
                 return self._download_media(ydl)
             finally:
-                if self._section_pp is not None:
-                    self._section_pp.close()
+                pp.close()
+
+    def use_server(self, ydl) -> gofetch.FetchPP:
+        """Дорожки YouTube качает сервер (см. gofetch)."""
+        self._server.max_bytes = self.source_max_mb * 1048576
+        gofetch.install(self._server)
+        pp = gofetch.FetchPP(ydl, self._server, (self.info or {}).get("duration"),
+                             on_fallback=lambda: setattr(self, "trim_after", True),
+                             on_start=self.note_title)
+        ydl.add_post_processor(pp, when="before_dl")
+        return pp
+
+    def note_title(self, info: dict) -> None:
+        """Название ролика плейлиста — для имени в архиве."""
+        if self.playlist and info.get("playlist_index"):
+            self.pl_titles[int(info["playlist_index"])] = info.get("title") or ""
 
     def _download_media(self, ydl) -> str | None:
         info = None
@@ -608,19 +613,9 @@ def execute(spec: dict, out) -> dict:
     """Выполнить задачу и вернуть итоговое событие done (без "ev")."""
     job = Job(spec, out)
     result = _execute(job)
-    if racefd.STATS["conn_fail"] >= 20:
-        # Без ссылки: только домен и виды ошибок — чтобы видеть, что именно
-        # мешает (HTTP-отказ, таймаут, обрыв) на прямом пути и через egress.
-        logging.warning("racefd %s: удачных %d, неудач %d: %s", dl._host_of(job.url),
-                        racefd.STATS["conn_ok"], racefd.STATS["conn_fail"],
-                        dict(sorted(racefd.FAIL_KINDS.items(), key=lambda kv: -kv[1])[:6]))
-    # Метрики движка для статистики производительности (без ссылок).
-    engine = ("images" if job.images_mode
-              else "racefd" if racefd.STATS["files"] else "ytdlp")
-    result["metrics"] = {"engine": engine, "mirrors": racefd.STATS["mirrors"],
-                         "conn_ok": racefd.STATS["conn_ok"],
-                         "conn_fail": racefd.STATS["conn_fail"],
-                         "egress_bytes": racefd.STATS["egress_bytes"]}
+    # Метрики движка для статистики. Свой загрузчик (engine "go") и его
+    # соединения сервер учитывает сам.
+    result["metrics"] = {"engine": "images" if job.images_mode else "ytdlp"}
     return result
 
 
@@ -632,6 +627,9 @@ def _execute(job: Job) -> dict:
 
     try:
         return job.run()
+    except gofetch.Refused as e:
+        return {"status": "error", "error": "На сервере закончилось место"
+                if str(e) == "disk" else job.too_big_error()}
     except yt_dlp.utils.DownloadCancelled:
         # Ручная остановка эфира — это «сохранить записанное». Сторож же
         # (размер, место) ставит job.error — тогда это ошибка.
@@ -646,8 +644,7 @@ def _execute(job: Job) -> dict:
         if job.cancelled:
             return {"status": "cancelled"}
         if job.error:
-            # Сторож оборвал отрезок из потока сессии (racefd.SectionSession):
-            # ffmpeg упал с обрывом, но причина — наша, а не yt-dlp.
+            # Причина — наш предел, а не yt-dlp.
             return {"status": "error", "error": job.error}
         logging.warning("загрузка не удалась (%s): %s",
                         dl._host_of(job.url), type(e).__name__)
@@ -682,9 +679,6 @@ def main() -> int:
     os.dup2(devnull, 1)
     logging.basicConfig(level=logging.WARNING, format="[job] %(message)s")
     _force_ipv4()
-    # Видео с googlevideo — своим параллельным загрузчиком (см. racefd).
-    if config.YT_PARALLEL:
-        racefd.install()
     try:
         spec = json.loads(sys.stdin.readline())
     except (ValueError, OSError):

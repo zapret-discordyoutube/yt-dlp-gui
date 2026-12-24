@@ -389,30 +389,3 @@ def test_playlist_probe_via_egress_when_youtube_is_silent(monkeypatch):
 
 
 # --- Туннель пула для разбора через egress ---------------------------------
-
-def test_egress_pool_skips_dead_tunnel(monkeypatch):
-    """Разбор через egress брал первый туннель пула; 13.10.2026 он был «живым
-    трупом» (ssh держит связь, данные не идут), и загрузка висела на подготовке
-    при 31 рабочем туннеле."""
-    import config
-    pool = ["socks5://127.0.0.1:1", "socks5://127.0.0.1:2", "socks5://127.0.0.1:3"]
-    monkeypatch.setattr(config, "EGRESS_POOL", pool)
-    monkeypatch.setattr(dl.random, "randrange", lambda n: 0)
-    monkeypatch.setattr(dl, "_tunnel_alive", lambda proxy: proxy != pool[0])
-    assert dl.egress_pool_proxy() == pool[1]
-    monkeypatch.setattr(dl, "_tunnel_alive", lambda proxy: False)
-    assert dl.egress_pool_proxy() == pool[0], "все молчат — отдаём хоть какой-то, а не падаем"
-
-
-def test_tunnel_alive_checks_the_far_end():
-    """Порт туннеля отвечает всегда; «жив» — когда соединение дошло дальше."""
-    import socket
-    srv = socket.socket()
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(1)
-    port = srv.getsockname()[1]
-    try:
-        assert dl._tunnel_alive(f"socks5://127.0.0.1:{port}", timeout=0.3) is False
-    finally:
-        srv.close()
-    assert dl._tunnel_alive(f"socks5://127.0.0.1:{port}", timeout=0.3) is False

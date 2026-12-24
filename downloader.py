@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import logging
-import random
 import re
 import socket
 import ssl
@@ -72,7 +71,7 @@ _VIDEO_AUDIO = {
 #    Telegram выглядит блёклым, а SDR-вариант есть почти всегда с тем же
 #    битрейтом. Ролик только в HDR всё равно берётся в HDR.
 #  * proto:https — премиальные HLS-форматы (616) идут штатным загрузчиком
-#    без racefd и висли на заблокированных видеосерверах.
+#    без своего загрузчика (gofetch) и висли на части видеосерверов.
 #  * vbr, а не br/tbr/size: у звука vbr нет (0), и он по-прежнему выбирается
 #    дефолтом (lang, quality, acodec) — с br выбирался дубляж или DRC-дорожка
 #    вместо оригинала. lang и quality — до vbr по той же причине.
@@ -88,7 +87,7 @@ def size_filter(duration: float | None) -> str:
     """Фильтр видеодорожки «влезет в MAX_FILESIZE_MB вместе со звуком».
 
     Без него «Авто» брало 4K и на ролике длиннее ~12 минут падало, скачав
-    2 ГБ: max_filesize yt-dlp смотрит каждую дорожку отдельно, а racefd его
+    2 ГБ: max_filesize yt-dlp смотрит каждую дорожку отдельно, а gofetch его
     не читает вовсе — срабатывал только сторож размера в исполнителе.
     Размер у формата бывает точным (filesize), примерным (filesize_approx)
     или только битрейтом (tbr — HLS), поэтому ограничиваем все три; '?' —
@@ -218,8 +217,8 @@ def build_format(kind: str, height: str = "auto", acodec: str = "best",
 
 
 def is_youtube(url: str) -> bool:
-    """YouTube: свой IP, свой загрузчик (racefd), отрезок — «по запросу»
-    (racefd.SectionPP). Проверяем хост, а не подстроку, чтобы не ловить
+    """YouTube: свой IP, свой загрузчик (gofetch), отрезок — «по запросу»
+    (gofetch.FetchPP). Проверяем хост, а не подстроку, чтобы не ловить
     чужие домены."""
     host = (urlparse(url).hostname or "").lower().removeprefix("www.")
     return host in _YT_HOSTS or host.endswith(".youtube.com") or host == "youtu.be"
@@ -228,7 +227,7 @@ def is_youtube(url: str) -> bool:
 def clip_range_opts(start: float, end: float | None) -> dict:
     """Опции yt-dlp для частичного скачивания только отрезка (сайты с прямыми
     форматами: X, Vimeo и т.п.). YouTube — те же опции, но без
-    перекодирования, и ffmpeg читает через racefd.SectionSession (см.
+    перекодирования, и ffmpeg читает с локального сервера, server/section.go (см.
     jobrunner.ydl_opts); HLS там откатывается на целый ролик + trim_file."""
     rng_end = end if end is not None else float("inf")
     return {
@@ -477,51 +476,9 @@ def yt_egress_fallback(url: str) -> bool:
                 and is_youtube(url) and not yt_direct_ok())
 
 
-def _tunnel_alive(proxy: str, timeout: float = 3.0) -> bool:
-    """SOCKS-туннель доносит соединение до YouTube? Порт туннеля отвечает
-    всегда — проверяем дальний конец."""
-    import socks                      # PySocks: нужен только с пулом туннелей
-    u = urlparse(proxy)
-    s = socks.socksocket()
-    try:
-        s.set_proxy(socks.SOCKS5, u.hostname, u.port, rdns=u.scheme == "socks5h")
-        s.settimeout(timeout)
-        s.connect((YT_REACH_HOST, 443))
-        return True
-    except (OSError, ValueError):
-        return False
-    finally:
-        s.close()
-
-
-def egress_pool_proxy() -> str:
-    """Живой туннель пула — для разбора ролика через egress (куски racefd
-    раздаёт по туннелям сам и мёртвые обходит).
-
-    Раньше брался первый туннель. 13.10.2026 именно он оказался «живым
-    трупом»: ssh держит связь (ServerAlive проходит), а данные не идут — и
-    вся загрузка через egress висела на подготовке при 31 рабочем туннеле.
-    Начинаем со случайного, чтобы разборы не садились на один туннель.
-    """
-    pool = config.EGRESS_POOL
-    start = random.randrange(len(pool))
-    for i in range(min(len(pool), 4)):
-        proxy = pool[(start + i) % len(pool)]
-        if _tunnel_alive(proxy):
-            return proxy
-    return pool[start]
-
-
 def task_proxy(url: str, use_egress: bool) -> str | None:
-    """Прокси загрузки: запасной egress при бане, иначе основной PROXY. YouTube
-    через egress идёт через пул туннелей (racefd раздаёт их потокам): один
-    туннель провайдер режет до ~300 КБ/с."""
-    if use_egress:
-        if config.EGRESS_POOL and is_youtube(url):
-            return egress_pool_proxy()
-        if config.EGRESS_PROXY:
-            return config.EGRESS_PROXY
-    return config.PROXY or None
+    """Прокси загрузки: запасной egress при бане, иначе основной PROXY."""
+    return (config.EGRESS_PROXY if use_egress else "") or config.PROXY or None
 
 
 def is_youtube_list(url: str) -> bool:

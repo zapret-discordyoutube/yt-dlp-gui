@@ -1,12 +1,5 @@
-"""Исполнитель загрузок в отдельном процессе: итог, отмена, сторож зависаний.
-
-Сеть наружу не нужна: источник — локальный сокет, который либо закрыт
-(ошибка сразу), либо принимает соединение и молчит (зависший сервер).
-"""
+"""Исполнитель загрузок: опции yt-dlp, отрезки, архивы."""
 import shutil
-import socket
-import threading
-import time
 
 import pytest
 
@@ -14,48 +7,9 @@ import config
 import downloader as dl
 
 
-@pytest.fixture
-def silent_server():
-    """Принимает соединения и ничего не отвечает — как зависший CDN."""
-    srv = socket.socket()
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(16)
-    held = []
-    stop = threading.Event()
-
-    def loop():
-        srv.settimeout(0.2)
-        while not stop.is_set():
-            try:
-                c, _ = srv.accept()
-                held.append(c)
-            except OSError:
-                continue
-    threading.Thread(target=loop, daemon=True).start()
-    yield f"http://127.0.0.1:{srv.getsockname()[1]}/video.mp4"
-    stop.set()
-    for c in held:
-        c.close()
-    srv.close()
-
-
-def _closed_port_url():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return f"http://127.0.0.1:{port}/video.mp4"
-
-
-def _run_async(m, t):
-    th = threading.Thread(target=m._run, args=(t,), daemon=True)
-    th.start()
-    return th
-
-
 def test_youtube_prefers_https_formats():
     """HLS-форматы YouTube висли на заблокированном сервере: при равном
-    разрешении берём https (его качает racefd со сменой сервера)."""
+    разрешении берём https (его качает сервер, см. gofetch)."""
     import io
     import jobrunner
     yt = jobrunner.Job({"id": "6" * 32, "url": "https://www.youtube.com/watch?v=x",
@@ -80,16 +34,6 @@ def test_youtube_uses_own_source_ip(monkeypatch):
     assert yt.ydl_opts()["source_address"] == "203.0.113.9"
     assert "source_address" not in other.ydl_opts()
     assert "source_address" not in via_egress.ydl_opts()
-
-
-def test_racefd_direct_session_binds_source_ip(monkeypatch):
-    import racefd
-    monkeypatch.setattr(config, "YT_SOURCE_IP", "203.0.113.9")
-    s = racefd._direct_session()
-    ad = s.get_adapter("https://rr1---sn-x.googlevideo.com/videoplayback")
-    assert isinstance(ad, racefd._SourceAdapter) and ad._source_ip == "203.0.113.9"
-    monkeypatch.setattr(config, "YT_SOURCE_IP", "")
-    assert not isinstance(racefd._direct_session().get_adapter("https://x/"), racefd._SourceAdapter)
 
 
 def test_bundle_playlist_names_and_skips_playlist_files(tmp_path, monkeypatch):
@@ -272,6 +216,3 @@ def test_youtube_clip_uses_ranges_without_reencode():
     opts = job.ydl_opts()
     assert "download_ranges" in opts and opts["force_keyframes_at_cuts"] is False
     assert job.trim_after is False
-
-
-# --- «Для старого ТВ» -------------------------------------------------------

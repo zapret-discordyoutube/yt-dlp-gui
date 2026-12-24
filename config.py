@@ -21,40 +21,11 @@ DATA_DIR = Path(os.environ.get("YTG_DATA_DIR", BASE_DIR / "data"))
 # а не снижение параллельности (при 4 скорость падала вдвое).
 CONCURRENT_FRAGMENTS = int(os.environ.get("YTG_CONCURRENT_FRAGMENTS", "8"))
 
-# Файлы с googlevideo качать своим параллельным загрузчиком (racefd):
-# DPI пропускает лишь часть соединений, и много коротких попыток находят
-# живые за секунды. Выключатель — на случай, если он начнёт мешать.
-YT_PARALLEL = os.environ.get("YTG_YT_PARALLEL", "1") == "1"
-# Общий список заблокированных видеосерверов (hostban): сервер, к которому
-# подряд BAN_FAILS соединений не прошло ни одно, все загрузки обходят
-# BAN_TTL_SEC секунд (блокировки со временем меняются). Удача снимает бан.
-BAN_FAILS = int(os.environ.get("YTG_BAN_FAILS", "8"))
-BAN_TTL_SEC = int(os.environ.get("YTG_BAN_TTL_SEC", "900"))
-
-
-def _parse_pool(raw: str) -> list[str]:
-    """Пул прокси: через запятую, либо диапазон портов
-    'socks5h://127.0.0.1:18110-18125'."""
-    import re
-    out = []
-    for part in (x.strip() for x in raw.split(",")):
-        m = re.fullmatch(r"(socks5h?://[^/:]+:)(\d+)-(\d+)", part)
-        if m:
-            out += [f"{m.group(1)}{p}" for p in range(int(m.group(2)), int(m.group(3)) + 1)]
-        elif part:
-            out.append(part)
-    return out
-
-
 # Отдельный IP для YouTube (выдан хостером): прямые соединения к YouTube идут
 # с него. На основном IP YouTube включил антибот, а новому выдаёт другие,
 # незаблокированные видеосерверы. Адрес поднимает ytgrab-youtube-ip.service.
 # Пусто — YouTube идёт с основного IP.
 YT_SOURCE_IP = os.environ.get("YTG_YT_SOURCE_IP", "").strip()
-
-# Пул SOCKS-туннелей до egress-узла для YouTube, когда все прямые видеосерверы
-# ролика заблокированы (racefd). Задаёт только администратор. Пусто — выкл.
-EGRESS_POOL = _parse_pool(os.environ.get("YTG_EGRESS_POOL", ""))
 
 # Прокси для исходящих запросов yt-dlp (socks5://host:port или http://...).
 # Задаётся ТОЛЬКО администратором через окружение и никогда не принимается
@@ -73,8 +44,8 @@ EGRESS_PROXY = os.environ.get("YTG_EGRESS_PROXY", "").strip()
 # EGRESS_PROXY. Без EGRESS_PROXY только пишет в журнал и в /readyz.
 YT_REACH_CHECK = os.environ.get("YTG_YT_REACH_CHECK", "1") == "1"
 MAX_FILESIZE_MB = int(os.environ.get("YTG_MAX_FILESIZE_MB", "2048"))   # потолок на один файл
-# Отрезок с YouTube качается «по запросу» — только нужные байты (racefd.
-# SectionSession). Но HLS-дорожки так не умеют: тогда ролик качается ЦЕЛИКОМ
+# Отрезок с YouTube качается «по запросу» — только нужные байты
+# (server/section.go). Но HLS-дорожки так не умеют: тогда ролик качается ЦЕЛИКОМ
 # и режется потом (jobrunner.trim_file) — для этого отката свой потолок на
 # целый ролик. Результат — по-прежнему не больше MAX_FILESIZE_MB.
 CLIP_SOURCE_MAX_MB = int(os.environ.get("YTG_CLIP_SOURCE_MAX_MB", "4096"))
