@@ -75,3 +75,21 @@ func (c *infoCache) get(url string, egress bool) *cachedProbe {
 	}
 	return nil
 }
+
+// refresh подменяет в разборе ссылки на файлы: прежние оказались негодными.
+func (c *infoCache) refresh(url string, info json.RawMessage) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	old := c.m[cacheKey(url)]
+	if old == nil || old.Egress || len(info) == 0 {
+		return
+	}
+	// Копия: прежний разбор могли уже отдать, и его читают без блокировки.
+	p := *old
+	p.Info, p.at = info, time.Now()
+	for k, v := range c.m {
+		if v == old {
+			c.m[k] = &p
+		}
+	}
+}

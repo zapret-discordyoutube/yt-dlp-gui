@@ -50,6 +50,11 @@ func serve(c *Config) error {
 	var lns []net.Listener
 	for _, a := range c.Bind {
 		ln, err := net.Listen("tcp", a)
+		// При загрузке контейнера адрес появляется чуть позже службы.
+		for i := 0; i < 60 && errors.Is(err, syscall.EADDRNOTAVAIL); i++ {
+			time.Sleep(500 * time.Millisecond)
+			ln, err = net.Listen("tcp", a)
+		}
 		if err != nil {
 			return err
 		}

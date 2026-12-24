@@ -45,3 +45,19 @@ def test_cache_keeps_different_videos_apart():
     assert dl._cache_key("https://example.com/w?key=1") != dl._cache_key("https://example.com/w?key=2")
     assert dl._cache_key("https://youtu.be/aqz-KE-bpKQ?si=1") == \
         dl._cache_key("https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=5")
+
+
+def test_refresh_replaces_only_refused_links(monkeypatch):
+    """Годный разбор не трогаем; негодный — разбираем заново, пока не годный."""
+    import racefd
+    url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+
+    def info(ei):
+        return {"formats": [{"format_id": "137", "protocol": "https", "filesize": 1 << 26,
+                             "url": f"https://rr1---sn-x.googlevideo.com/v?ei={ei}"}]}
+    monkeypatch.setattr(racefd, "link_ok", lambda u, size, headers=None: "bad" not in u)
+    left = [info("bad2"), info("good")]
+    monkeypatch.setattr(dl, "_probe_extract", lambda u, proxy: left.pop(0))
+    assert engine.refresh(url, info("good")) is None and len(left) == 2
+    assert "ei=good" in engine.refresh(url, info("bad"))["formats"][0]["url"] and not left
+    assert engine.refresh("https://example.com/v", info("bad")) is None

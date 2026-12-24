@@ -20,3 +20,19 @@ func TestCacheKeepsDifferentVideosApart(t *testing.T) {
 		t.Error("одна и та же запись YouTube разошлась по ключам")
 	}
 }
+
+func TestCacheRefreshReplacesLinks(t *testing.T) {
+	c := newInfoCache()
+	old := &cachedProbe{Info: []byte("old"), Duration: 5}
+	c.put(old, "https://youtu.be/aqz-KE-bpKQ", "https://example.com/other-name")
+	c.refresh("https://youtu.be/aqz-KE-bpKQ", []byte("new"))
+	for _, u := range []string{"https://youtu.be/aqz-KE-bpKQ", "https://example.com/other-name"} {
+		if p := c.get(u, false); p == nil || string(p.Info) != "new" || p.Duration != 5 {
+			t.Errorf("%s: %+v", u, p)
+		}
+	}
+	if string(old.Info) != "old" {
+		t.Error("отданный разбор изменён")
+	}
+	c.refresh("https://example.com/unknown", []byte("new")) // забытая ссылка — не беда
+}

@@ -24,7 +24,7 @@ import re
 import sys
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import socket
 
@@ -47,8 +47,16 @@ RATE_LIMIT_PAUSE = 2.0
 # но этот файл по ней больше не отдаст. Столько 403 подряд — ссылку бросаем;
 # все ссылки мёртвые и новых не будет — загрузку прекращаем сразу (исполнитель
 # разберёт ролик заново), а не долбим 403 тысячами до MAX_FAILS.
+#
+# Чаще всего негодна сразу вся выдача: YouTube изредка (1 разбор из 7, замер
+# 24.12.2026) даёт ссылки, по которым отдаёт только первые мегабайты, а на
+# остальное отвечает 403. Повторный разбор даёт годные. Ссылки одного разбора
+# несут общий параметр ei — по нему отбрасываем и ссылки остальных дорожек.
 DEAD_LINK_CODE = "HTTP 403"
 DEAD_LINK_FAILS = 6
+LINK_PROBE_FROM = 8 << 20  # файлы меньше не проверяем: начало отдают и негодные
+START_GRACE = 2.5          # столько секунд новые соединения, которые уже отвечают,
+                           # считаем живыми, не требуя целого куска
 WORKERS = 12             # соединений на файл
 WORKERS_BIG = 16         # на большой файл (4K и т.п.) напрямую: больше — упор в лимит запросов
 WORKERS_EGRESS_BIG = 32  # на большой файл целиком через egress-пул — по туннелю на поток
@@ -142,7 +150,40 @@ class _Slot:
 # берёт готовую ссылку, найденную при разборе ради видео.
 _HOSTS: dict[str, list[int]] = {}                 # netloc -> [удачи, неудачи]
 _ALT: dict[tuple, dict[str, str]] = {}            # (страница, формат, размер) -> {netloc: url}
+_DEAD_SESSIONS: set[str] = set()                  # ei разборов с негодными ссылками
 _mirror_lock = threading.Lock()
+
+
+def _link_session(url: str) -> str:
+    """Отпечаток разбора, которым получена ссылка."""
+    return (parse_qs(urlparse(url).query).get("ei") or [url])[0]
+
+
+def _session_dead(url: str) -> bool:
+    with _mirror_lock:
+        return _link_session(url) in _DEAD_SESSIONS
+
+
+def link_ok(url: str, size: int, headers: dict | None = None) -> bool:
+    """Отдаёт ли ссылка середину файла. False — только на явный отказ (403):
+    сбой связи о самой ссылке ничего не говорит."""
+    if size < LINK_PROBE_FROM:
+        return True
+    at = int(size * 0.6)
+    s = _direct_session()
+    try:
+        with s.get(url, headers={**(headers or {}), "Range": f"bytes={at}-{at}"},
+                   timeout=(CONNECT_TIMEOUT, 5), stream=True) as r:
+            code = r.status_code
+    except requests.RequestException:
+        return True
+    finally:
+        s.close()
+    if code != 403:
+        return True
+    with _mirror_lock:
+        _DEAD_SESSIONS.add(_link_session(url))
+    return False
 
 
 _ips: dict[str, str | None] = {}
@@ -364,12 +405,17 @@ class RaceFD(FileDownloader):
         # Задача целиком через egress (YouTube не пускает наш IP): ссылка
         # привязана к IP узла, качаем только через пул, прямой путь не трогаем.
         egress_only = bool(self.params.get("proxy")) and bool(pool)
-        mirrors: list[list] = [[info_dict["url"], 0, 0, "egress" if egress_only else None]]
         # Ссылки на этот же формат на других серверах — из прошлых разборов
         # (и через egress, если прошлая дорожка задачи уже туда уходила).
         with _mirror_lock:
             known = dict(_ALT.get(_alt_key(info_dict, size), {}))
             known_egress = dict(_ALT.get(_alt_key(info_dict, size, "egress"), {}))
+        first = info_dict["url"]
+        # Прошлая дорожка задачи показала, что этот разбор негоден: свежая
+        # ссылка уже есть (пусть и на тот же сервер) — начинаем с неё.
+        if not egress_only and _session_dead(first):
+            first = next((u for u in known.values() if not _session_dead(u)), first)
+        mirrors: list[list] = [[first, 0, 0, "egress" if egress_only else None]]
         if not egress_only:
             for netloc, alt in known.items():
                 if all(urlparse(x[0]).netloc != netloc for x in mirrors):
@@ -377,6 +423,7 @@ class RaceFD(FileDownloader):
             for alt in list(known_egress.values())[:1]:
                 mirrors.append([alt, 0, 0, "egress"])
         alive: dict[int, float] = {}             # поток -> время последней удачи
+        begun: dict[int, float] = {}             # поток -> когда сервер ему ответил
         forbidden: dict[int, int] = {}           # зеркало -> 403 подряд
         dead: set[int] = set()                   # зеркала с мёртвой ссылкой
         headers = dict(info_dict.get("http_headers") or {})
@@ -407,6 +454,7 @@ class RaceFD(FileDownloader):
         # номер дескриптора уже переиспользован.
         wlock = threading.Lock()
         stop = threading.Event()
+        wake = threading.Event()        # есть о чём подумать, не дожидаясь такта
 
         def next_chunk() -> int | None:
             if demand is not None:
@@ -497,6 +545,17 @@ class RaceFD(FileDownloader):
                             _count("avoided")
                             stop.wait(0.5)
                             continue
+                    # Ссылка негодна, а другой пока нет: ждём разбора, а не
+                    # собираем новые 403.
+                    with lock:
+                        gone = m in dead
+                    if gone:
+                        m = best_mirror()
+                        with lock:
+                            gone = m in dead
+                        if gone:
+                            stop.wait(0.05)
+                            continue
                     i = next_chunk()
                     if i is None:
                         return
@@ -516,6 +575,7 @@ class RaceFD(FileDownloader):
                         if r.status_code not in (200, 206):
                             r.close()
                             raise OSError(f"HTTP {r.status_code}")
+                        begun[wid] = time.monotonic()
                         pos = start
                         # Ответ читаем до конца, даже если кусок уже добил
                         # другой: недочитанный ответ губит соединение, а новое
@@ -534,7 +594,9 @@ class RaceFD(FileDownloader):
                         with lock:
                             fails[0] = 0
                             mr[1] += 1
-                            forbidden.pop(mi, None)
+                            # Начало файла отдают и негодные ссылки.
+                            if i != 0:
+                                forbidden.pop(mi, None)
                             alive[wid] = time.monotonic()
                         _count("conn_ok")
                         if mr[3] is not None:
@@ -573,8 +635,11 @@ class RaceFD(FileDownloader):
                             # заносим (иначе его обходили бы все загрузки).
                             with lock:
                                 forbidden[mi] = forbidden.get(mi, 0) + 1
-                                if forbidden[mi] >= DEAD_LINK_FAILS:
+                                if forbidden[mi] >= DEAD_LINK_FAILS and mi not in dead:
                                     dead.add(mi)
+                                    with _mirror_lock:
+                                        _DEAD_SESSIONS.add(_link_session(mr[0]))
+                                    wake.set()
                         else:
                             _m_note(mr, False)
                         with lock:
@@ -589,7 +654,8 @@ class RaceFD(FileDownloader):
                         # большинство потоков простаивать, когда он снова
                         # начинал пускать. На отказ «слишком часто» — дольше.
                         backoff = min(MAX_BACKOFF, backoff * 2 or 0.5)
-                        stop.wait(RATE_LIMIT_PAUSE if str(e) in RATE_LIMIT_CODES else backoff)
+                        stop.wait(RATE_LIMIT_PAUSE if str(e) in RATE_LIMIT_CODES
+                                  else 0.05 if str(e) == DEAD_LINK_CODE else backoff)
                     finally:
                         with lock:
                             inflight[i] -= 1
@@ -630,6 +696,7 @@ class RaceFD(FileDownloader):
             finally:
                 last_resolve[0] = time.monotonic()
                 resolving.clear()
+                wake.set()
         egress_state = {"started": any(x[3] for x in mirrors), "running": False,
                         "prefetched": None}
 
@@ -698,7 +765,8 @@ class RaceFD(FileDownloader):
         moved = [time.monotonic(), -1]          # когда в последний раз шли байты
         try:
             while True:
-                time.sleep(0.5)
+                wake.wait(0.5)
+                wake.clear()
                 with lock:
                     done_now = min(size, got[0] + sum(partial.values()))
                     all_done = (len(finished) == n_chunks if demand is None
@@ -727,9 +795,15 @@ class RaceFD(FileDownloader):
                 else:
                     stalled = None
                     few_alive = n_alive < len(slots) // 2
-                if (few_alive and not resolving.is_set()
+                    # Загрузка только началась, и серверы отвечают: первые
+                    # куски ещё в пути, а не «мало живых». Без этой отсрочки
+                    # почти каждая загрузка делала два лишних разбора ролика.
+                    if (few_alive and time.time() - started < START_GRACE
+                            and len(begun) >= len(slots) // 2):
+                        few_alive = False
+                if ((all_dead or (few_alive and mono - last_resolve[0] > RESOLVE_EVERY))
+                        and not resolving.is_set()
                         and not egress_only and rounds[0] < MAX_RESOLVE_ROUNDS
-                        and mono - last_resolve[0] > RESOLVE_EVERY
                         and len(mirrors) < MAX_MIRRORS):
                     rounds[0] += 1
                     resolving.set()
@@ -1237,6 +1311,12 @@ def _fresh_url(info: dict, size: int, proxy: str | None = None) -> str | None:
             data = ydl.sanitize_info(data)
     except Exception:                                   # noqa: BLE001
         return None
+    if not proxy:
+        # Разбор тоже бывает негодным — такие ссылки не берём и не запоминаем.
+        mine = next((f for f in data.get("formats") or []
+                     if f.get("format_id") == fid and _size_of(f) == size and f.get("url")), None)
+        if mine and not link_ok(mine["url"], size, info.get("http_headers")):
+            return None
     # Разбор приносит ссылки на ВСЕ форматы — запоминаем их: следующей
     # дорожке задачи новый разбор уже не понадобится.
     found = None

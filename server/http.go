@@ -44,7 +44,7 @@ type server struct {
 
 func newServer(c *Config) *server {
 	cache := newInfoCache()
-	s := &server{c: c, cache: cache, stats: openStats(c), probers: newProbers(c),
+	s := &server{c: c, cache: cache, stats: openStats(c), probers: newProbers(c, cache.refresh),
 		git: &gitLink{host: gitFallback}, reach: newYTReach(c), limits: newRateLimiter(c),
 		closing: make(chan struct{}), flight: map[string]*flight{}}
 	s.probe = s.probers.probe

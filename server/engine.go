@@ -142,6 +142,8 @@ type multiPost struct {
 type probeReply struct {
 	ID        uint64          `json:"id"`
 	Hello     bool            `json:"hello"`
+	Refresh   bool            `json:"refresh"` // вдогонку: свежие ссылки для URL
+	URL       string          `json:"url"`
 	Version   string          `json:"version"`
 	OK        bool            `json:"ok"`
 	Kind      string          `json:"kind"`
@@ -174,10 +176,11 @@ type probers struct {
 	next    atomic.Uint64
 	ids     atomic.Uint64
 	version atomic.Value
+	refresh func(url string, info json.RawMessage)
 }
 
-func newProbers(c *Config) *probers {
-	p := &probers{c: c}
+func newProbers(c *Config, refresh func(url string, info json.RawMessage)) *probers {
+	p := &probers{c: c, refresh: refresh}
 	p.version.Store("")
 	for range c.ProbeWorkers {
 		w := &probeWorker{c: c}
@@ -225,6 +228,10 @@ func (w *probeWorker) read(p *probers, proc *pyProc, wait map[uint64]chan *probe
 		}
 		if m.Hello {
 			p.version.Store(m.Version)
+			continue
+		}
+		if m.Refresh {
+			p.refresh(m.URL, m.Info)
 			continue
 		}
 		w.mu.Lock()

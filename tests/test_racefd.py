@@ -537,3 +537,90 @@ class _FakeSess:
 
     def close(self):
         pass
+
+
+# --- негодный разбор: начало файла отдают, остальное — 403 -------------------
+
+class _HeadOnlyHandler(_RangeHandler):
+    """Ссылка с ei=bad отдаёт только первый кусок, остальные — целиком."""
+    log: list = []
+
+    def do_GET(self):
+        start = int(self.headers["Range"].split("=")[1].split("-")[0])
+        bad = "ei=bad" in self.path
+        type(self).log.append((bad, start))
+        if bad and start > 0:
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        end = int(self.headers["Range"].split("-")[1])
+        body = DATA[start:end + 1]
+        self.send_response(206)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@pytest.fixture
+def head_only():
+    _HeadOnlyHandler.log = []
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _HeadOnlyHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}/videoplayback"
+    srv.shutdown()
+
+
+@pytest.fixture
+def no_dead_sessions(monkeypatch):
+    monkeypatch.setattr(racefd, "_DEAD_SESSIONS", set())
+
+
+def _track(url, fid):
+    return {"url": url, "filesize": len(DATA), "http_headers": {}, "format_id": fid,
+            "webpage_url": "https://www.youtube.com/watch?v=x"}
+
+
+def test_bad_extraction_is_replaced_at_once(head_only, tmp_path, fresh_racefd, no_dead_sessions,
+                                            monkeypatch):
+    """Негодность видна с первых ответов: новый разбор — сразу, а не по таймеру,
+    и вторая дорожка начинает уже со свежей ссылки на том же сервере."""
+    import time
+    asked = []
+
+    def fresh(info, size):
+        asked.append(info["format_id"])
+        for fid in ("v", "a"):
+            racefd._ALT.setdefault(racefd._alt_key(_track("", fid), size), {})[
+                racefd.urlparse(head_only).netloc] = head_only + "?ei=good"
+        return head_only + "?ei=good"
+    monkeypatch.setattr(racefd, "_fresh_url", fresh)
+    ydl = yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True})
+    fd = racefd.RaceFD(ydl, {"quiet": True, "noprogress": True})
+    t = time.monotonic()
+    assert fd.real_download(str(tmp_path / "v"), _track(head_only + "?ei=bad", "v"))
+    assert time.monotonic() - t < racefd.RESOLVE_EVERY
+    assert (tmp_path / "v").read_bytes() == DATA
+    n, _HeadOnlyHandler.log = len(asked), []
+    assert fd.real_download(str(tmp_path / "a"), _track(head_only + "?ei=bad", "a"))
+    assert (tmp_path / "a").read_bytes() == DATA
+    assert len(asked) == n and not any(bad for bad, _ in _HeadOnlyHandler.log)
+
+
+def test_healthy_start_makes_no_extra_extraction(head_only, tmp_path, fresh_racefd,
+                                                 no_dead_sessions, monkeypatch):
+    asked = []
+    monkeypatch.setattr(racefd, "_fresh_url", lambda i, s: asked.append(1))
+    ydl = yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True})
+    fd = racefd.RaceFD(ydl, {"quiet": True, "noprogress": True})
+    assert fd.real_download(str(tmp_path / "v"), _track(head_only + "?ei=good", "v"))
+    assert not asked
+
+
+def test_link_ok_tells_refusal_from_network_trouble(head_only, no_dead_sessions, monkeypatch):
+    monkeypatch.setattr(racefd, "LINK_PROBE_FROM", 1)
+    assert racefd.link_ok(head_only + "?ei=good", len(DATA))
+    assert not racefd.link_ok(head_only + "?ei=bad", len(DATA))
+    assert racefd._session_dead("https://other.example/x?itag=140&ei=bad")
+    assert racefd.link_ok("http://127.0.0.1:9/x?ei=down", len(DATA))
+    assert not racefd._session_dead("http://127.0.0.1:9/x?ei=down")
