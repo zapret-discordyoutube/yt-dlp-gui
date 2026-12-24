@@ -15,11 +15,6 @@ import downloader as dl
 
 
 @pytest.fixture
-def manager():
-    return dl.DownloadManager()
-
-
-@pytest.fixture
 def silent_server():
     """Принимает соединения и ничего не отвечает — как зависший CDN."""
     srv = socket.socket()
@@ -52,77 +47,10 @@ def _closed_port_url():
     return f"http://127.0.0.1:{port}/video.mp4"
 
 
-def _task(url, tid):
-    return dl.Task(id=tid, url=url, title="Ролик", fmt="best", extra={}, label="l")
-
-
 def _run_async(m, t):
     th = threading.Thread(target=m._run, args=(t,), daemon=True)
     th.start()
     return th
-
-
-def test_error_is_reported_not_crashed(manager):
-    t = _task(_closed_port_url(), "1" * 32)
-    manager._run(t)
-    assert t.status == "error"
-    assert t.error and "Внутренняя" not in t.error
-    assert t.completed
-
-
-def test_cancel_stops_hung_job(manager, silent_server, monkeypatch):
-    """Зависший источник не вызывает хук прогресса — мягкая отмена не
-    срабатывает, и процесс обязан быть остановлен принудительно."""
-    monkeypatch.setattr(config, "CANCEL_GRACE_SEC", 1)
-    t = _task(silent_server, "2" * 32)
-    th = _run_async(manager, t)
-    deadline = time.time() + 20
-    while t.status != "preparing" and time.time() < deadline:
-        time.sleep(0.05)
-    assert t.status == "preparing", "исполнитель не сообщил о подготовке"
-    with manager.lock:
-        manager.tasks[t.id] = t
-    t0 = time.time()
-    assert manager.cancel(t.id)
-    # Отмена видна сразу, ещё до остановки процесса.
-    assert t.status == "cancelled"
-    th.join(timeout=15)
-    assert not th.is_alive(), "задача не остановилась после отмены"
-    assert time.time() - t0 < 3, "отмена зависшей загрузки заняла слишком долго"
-    assert t.status == "cancelled"
-
-
-def test_stall_watchdog_fails_task(manager, silent_server, monkeypatch):
-    monkeypatch.setattr(config, "STALL_SEC", 2)
-    monkeypatch.setattr(config, "CANCEL_GRACE_SEC", 1)
-    t = _task(silent_server, "3" * 32)
-    th = _run_async(manager, t)
-    th.join(timeout=20)
-    assert not th.is_alive(), "сторож не снял зависшую задачу"
-    assert t.status == "error"
-    assert "перестал отдавать" in t.error
-    assert not dl.task_files(t.id), "после сбоя остался мусор"
-
-
-def test_finished_filename_must_belong_to_task(manager, monkeypatch, tmp_path):
-    """Имя файла от исполнителя проверяется: чужой файл не выдаём."""
-    other = config.DOWNLOAD_DIR / ("f" * 32 + ".mp4")
-    other.write_bytes(b"x")
-    monkeypatch.setattr(manager, "_execute",
-                        lambda task: {"status": "finished", "filename": other.name})
-    t = _task("https://example.com/v", "4" * 32)
-    manager._run(t)
-    assert t.status == "error"
-    other.unlink()
-
-
-def test_metrics_are_filled(manager):
-    t = _task(_closed_port_url(), "5" * 32)
-    manager._run(t)
-    m = t.metrics
-    assert m["engine"] == "ytdlp"
-    assert m["total_ms"] is not None and m["queue_ms"] is not None
-    assert not any(k.startswith("_") for k in m), "служебные отметки утекли"
 
 
 def test_youtube_prefers_https_formats():
@@ -146,8 +74,9 @@ def test_youtube_uses_own_source_ip(monkeypatch):
     monkeypatch.setattr(config, "YT_SOURCE_IP", "203.0.113.9")
     yt = jobrunner.Job({"id": "8" * 32, "url": "https://www.youtube.com/watch?v=x"}, io.StringIO())
     other = jobrunner.Job({"id": "9" * 32, "url": "https://vimeo.com/1"}, io.StringIO())
+    monkeypatch.setattr(config, "EGRESS_PROXY", "socks5://127.0.0.1:18110")
     via_egress = jobrunner.Job({"id": "a" * 32, "url": "https://www.youtube.com/watch?v=x",
-                                "proxy": "socks5://127.0.0.1:18110"}, io.StringIO())
+                                "use_egress": True}, io.StringIO())
     assert yt.ydl_opts()["source_address"] == "203.0.113.9"
     assert "source_address" not in other.ydl_opts()
     assert "source_address" not in via_egress.ydl_opts()
@@ -346,80 +275,3 @@ def test_youtube_clip_uses_ranges_without_reencode():
 
 
 # --- «Для старого ТВ» -------------------------------------------------------
-
-def test_tv_bitrate_fits_size_limit(monkeypatch):
-    import jobrunner
-    monkeypatch.setattr(config, "MAX_FILESIZE_MB", 2048)
-    assert jobrunner.tv_video_kbps(300) == jobrunner.TV_MAX_VIDEO_KBPS
-    assert jobrunner.tv_video_kbps(None) == jobrunner.TV_MAX_VIDEO_KBPS
-    for dur in (3600, 4 * 3600, 20 * 3600):
-        kbps = jobrunner.tv_video_kbps(dur)
-        total_mb = (kbps + jobrunner.TV_AUDIO_KBPS) * dur / 8192
-        assert kbps >= jobrunner.TV_MIN_VIDEO_KBPS
-        assert total_mb <= 2048 or kbps == jobrunner.TV_MIN_VIDEO_KBPS
-
-
-def test_tv_cmd_uses_profile_checked_on_the_tv():
-    import jobrunner
-    cmd = jobrunner.tv_cmd("in.mkv", "out.mkv", 3000)
-    joined = " ".join(cmd)
-    assert "-profile:v high" in joined and "-level:v 4.0" in joined
-    assert "-ar 48000" in joined and "-c:a aac" in joined
-    assert "-maxrate 3000k" in joined
-    assert cmd[-1] == "out.mkv"
-
-
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="нужен ffmpeg")
-def test_transcode_tv_produces_playable_mkv(tmp_path):
-    """Живой прогон: 1080p с звуком 44,1 кГц -> 720p High, AAC 48 кГц, MKV."""
-    import io
-    import json
-    import subprocess
-    import jobrunner
-    src = tmp_path / ("a" * 32 + ".mp4")
-    subprocess.run(
-        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=1920x1080:rate=25:duration=2",
-         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2",
-         "-c:v", "libx264", "-c:a", "aac", str(src)], check=True)
-    job = jobrunner.Job({"id": "a" * 32, "url": "https://example.com/v"}, io.StringIO())
-    out = job.transcode_tv(str(src))
-    assert out and out.endswith(".tv.mkv") and not src.exists()
-    info = json.loads(subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries",
-         "stream=codec_name,profile,height,sample_rate", "-of", "json", out],
-        capture_output=True, text=True, check=True).stdout)
-    v = next(s for s in info["streams"] if s["codec_name"] == "h264")
-    a = next(s for s in info["streams"] if s["codec_name"] == "aac")
-    assert v["profile"] == "High" and v["height"] == 720
-    assert a["sample_rate"] == "48000"
-
-
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="нужен ffmpeg")
-def test_transcode_tv_does_not_upscale_and_skips_audio_only(tmp_path):
-    import io
-    import subprocess
-    import jobrunner
-    small = tmp_path / ("b" * 32 + ".mp4")
-    subprocess.run(
-        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=25:duration=1",
-         "-c:v", "libx264", str(small)], check=True)
-    job = jobrunner.Job({"id": "b" * 32, "url": "https://example.com/v"}, io.StringIO())
-    out = job.transcode_tv(str(small))
-    assert subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "stream=height", "-of", "csv=p=0", out],
-        capture_output=True, text=True).stdout.strip() == "360"
-    music = tmp_path / ("c" * 32 + ".m4a")
-    subprocess.run(
-        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-c:a", "aac", str(music)],
-        check=True)
-    job2 = jobrunner.Job({"id": "c" * 32, "url": "https://example.com/v"}, io.StringIO())
-    assert job2.transcode_tv(str(music)) == str(music) and music.exists()
-
-
-def test_tv_flag_is_taken_out_of_ytdlp_opts():
-    import io
-    import jobrunner
-    job = jobrunner.Job({"id": "d" * 32, "url": "https://example.com/v",
-                         "extra": {dl.TV_KEY: True, "merge_output_format": "mkv"}},
-                        io.StringIO())
-    assert job.tv is True and dl.TV_KEY not in job.extra

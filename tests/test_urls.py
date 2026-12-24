@@ -7,67 +7,6 @@ import downloader as dl
 
 # --- validate_url -----------------------------------------------------------
 
-@pytest.mark.parametrize("url", [
-    "ftp://example.com/x",
-    "file:///etc/passwd",
-    "javascript:alert(1)",
-    "",
-    "   ",
-    "https://",
-])
-def test_validate_url_rejects_bad_schemes(url):
-    with pytest.raises(ValueError):
-        dl.validate_url(url)
-
-
-def test_validate_url_rejects_too_long():
-    with pytest.raises(ValueError) as e:
-        dl.validate_url("https://example.com/" + "a" * 2100)
-    assert str(e.value) == "empty_or_too_long"
-
-
-@pytest.mark.parametrize("addr", [
-    "127.0.0.1", "10.1.2.3", "192.168.0.5", "172.16.9.9",
-    "169.254.169.254",          # метаданные облака
-    "::1", "fe80::1", "fc00::1",
-])
-def test_validate_url_rejects_private_addresses(monkeypatch, addr):
-    import socket
-    family = socket.AF_INET6 if ":" in addr else socket.AF_INET
-    monkeypatch.setattr(dl.socket, "getaddrinfo",
-                        lambda *a, **k: [(family, None, None, "", (addr, 0))])
-    with pytest.raises(ValueError) as e:
-        dl.validate_url("https://evil.example/x")
-    assert str(e.value) == "private_host"
-
-
-def test_validate_url_rejects_host_with_any_private_address(monkeypatch):
-    """Имя может резолвиться в несколько адресов. Если хотя бы один
-    приватный — отказываем: иначе обход тривиален."""
-    import socket
-    monkeypatch.setattr(dl.socket, "getaddrinfo", lambda *a, **k: [
-        (socket.AF_INET, None, None, "", ("93.184.216.34", 0)),
-        (socket.AF_INET, None, None, "", ("127.0.0.1", 0)),
-    ])
-    with pytest.raises(ValueError):
-        dl.validate_url("https://mixed.example/x")
-
-
-def test_validate_url_accepts_public(monkeypatch):
-    import socket
-    monkeypatch.setattr(dl.socket, "getaddrinfo", lambda *a, **k: [
-        (socket.AF_INET, None, None, "", ("93.184.216.34", 0))])
-    assert dl.validate_url("https://example.com/v") == "https://example.com/v"
-
-
-def test_validate_url_rejects_unresolvable(monkeypatch):
-    import socket
-    def boom(*a, **k):
-        raise socket.gaierror("nope")
-    monkeypatch.setattr(dl.socket, "getaddrinfo", boom)
-    with pytest.raises(ValueError):
-        dl.validate_url("https://nonexistent.invalid/x")
-
 
 # --- canonical_url ----------------------------------------------------------
 
@@ -130,37 +69,6 @@ def test_canonical_url_survives_garbage():
 
 
 # --- safe_download_path -----------------------------------------------------
-
-@pytest.mark.parametrize("name", [
-    "../../etc/passwd", "sub/dir/file.mp4", "/etc/passwd",
-    "a\x00b", "", "..",
-])
-def test_safe_download_path_rejects_traversal(name):
-    assert dl.safe_download_path(name) is None
-
-
-def test_safe_download_path_accepts_real_file():
-    config.DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    f = config.DOWNLOAD_DIR / "deadbeef.mp4"
-    f.write_bytes(b"x")
-    try:
-        assert dl.safe_download_path("deadbeef.mp4") == f.resolve()
-    finally:
-        f.unlink()
-
-
-def test_safe_download_path_rejects_symlink_outside(tmp_path):
-    config.DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    outside = tmp_path / "secret.txt"
-    outside.write_text("секрет")
-    link = config.DOWNLOAD_DIR / "link.mp4"
-    if link.exists() or link.is_symlink():
-        link.unlink()
-    link.symlink_to(outside)
-    try:
-        assert dl.safe_download_path("link.mp4") is None
-    finally:
-        link.unlink()
 
 
 # --- pretty_filename --------------------------------------------------------

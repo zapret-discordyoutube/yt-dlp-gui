@@ -350,25 +350,6 @@ def test_reach_check_is_cached_and_one_failure_is_not_an_outage(monkeypatch):
     assert len(asked) == 2, "вторая попытка — только после неудачной первой, дальше кэш"
 
 
-def test_reach_outage_and_recovery_are_logged_once(monkeypatch, capsys):
-    """Поломку должно быть видно в журнале: 13.10.2026 он был пуст. Строка —
-    на смену состояния, а не на каждую проверку."""
-    import config
-    monkeypatch.setattr(config, "EGRESS_PROXY", "socks5h://127.0.0.1:1")
-    state = {"ok": False}
-    monkeypatch.setattr(dl, "_yt_direct_check", lambda: state["ok"])
-    monkeypatch.setattr(dl, "YT_REACH_FAIL_TTL_SEC", -1)     # без кэша: каждая проверка настоящая
-    assert dl.yt_direct_ok() is False
-    assert dl.yt_direct_ok() is False
-    assert dl.yt_direct_state()["ok"] is False
-    out = capsys.readouterr().out
-    assert out.count("[youtube] напрямую не отвечает") == 1 and "через egress" in out
-    state["ok"] = True
-    assert dl.yt_direct_ok() is True
-    assert "[youtube] напрямую снова отвечает" in capsys.readouterr().out
-    assert dl.yt_direct_state()["ok"] is True
-
-
 def test_https_alive_gives_up_on_silent_server():
     """Так выглядит блокировка по SNI: TCP принят, в ответ — тишина. Проверка
     обязана сдаться по таймауту, а не ждать вечно."""
@@ -435,4 +416,3 @@ def test_tunnel_alive_checks_the_far_end():
     finally:
         srv.close()
     assert dl._tunnel_alive(f"socks5://127.0.0.1:{port}", timeout=0.3) is False
-

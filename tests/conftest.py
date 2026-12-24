@@ -1,9 +1,8 @@
 """Общая подготовка тестов.
 
-ВАЖНО: переменные окружения выставляются ДО импорта config и app.
-`import app` на уровне модуля создаёт менеджер загрузок, который при старте
-подметает каталог загрузок. Если не перенаправить пути заранее, прогон
-тестов удалит файлы работающего сервиса — так уже случалось.
+ВАЖНО: переменные окружения выставляются ДО импорта config: иначе тесты писали
+бы в каталоги работающего сервиса. Сервер (очередь, HTTP, статистика) проверяют
+тесты Go: `go test ./server`.
 """
 import os
 import sys
@@ -13,10 +12,9 @@ from pathlib import Path
 _TMP = Path(tempfile.mkdtemp(prefix="ytg-tests-"))
 os.environ["YTG_DOWNLOAD_DIR"] = str(_TMP / "downloads")
 os.environ["YTG_DATA_DIR"] = str(_TMP / "data")
-os.environ["YTG_TRUST_PROXY"] = "0"
-os.environ["YTG_JANITOR_INTERVAL_SEC"] = "3600"   # уборщик не мешает тестам
-os.environ["YTG_MAX_CONCURRENT"] = "2"
-os.environ["YTG_QUEUE_MAX"] = "4"
+os.environ["YTG_MIN_FREE_DISK_MB"] = "1"          # тесты не зависят от места на диске
+(_TMP / "downloads").mkdir()          # папки в работе заводит сервер
+(_TMP / "data").mkdir()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -40,15 +38,6 @@ def _youtube_direct_ok(monkeypatch):
     import downloader as dl
     monkeypatch.setattr(dl, "_yt_direct_check", lambda: True)
     monkeypatch.setattr(dl, "_yt_reach", dl._YtReach())
-
-
-@pytest.fixture
-def client():
-    import app as app_module
-    app_module.app.config["TESTING"] = True
-    app_module._hits.clear()          # чистый rate limit на каждый тест
-    with app_module.app.test_client() as c:
-        yield c
 
 
 @pytest.fixture

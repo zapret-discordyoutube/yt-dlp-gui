@@ -1,25 +1,16 @@
-"""Ядро: работа с yt-dlp, менеджер фоновых задач, пресеты форматов."""
+"""Работа с yt-dlp: разбор ссылок, пресеты форматов, файлы задачи.
+
+Очередь, состояние задач и HTTP — в сервере на Go (server/)."""
 from __future__ import annotations
 
-import ipaddress
-import json
 import logging
-import os
-import queue
 import random
 import re
-import selectors
-import signal
 import socket
-import shutil
 import ssl
-import subprocess
-import sys
 import threading
 import time
-import uuid
 from collections import OrderedDict
-from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlunparse
 
@@ -226,65 +217,12 @@ def build_format(kind: str, height: str = "auto", acodec: str = "best",
     raise ValueError("unknown_kind")
 
 
-_MERGE_CONTAINERS = {"mp4", "webm", "mkv", "mov"}
-
-# Разрешаем произвольный выбор формата, но только как ID (и связку через '+').
-# Запрещены скобки, фильтры, '/', пробелы — то есть синтаксис селекторов yt-dlp.
-_FORMAT_ID_RE = re.compile(
-    r"^[A-Za-z0-9_\-.=:@~]{1,64}(\+[A-Za-z0-9_\-.=:@~]{1,64})?$")
-
-# Регулярка выше пропускала не только идентификаторы, но и КЛЮЧЕВЫЕ СЛОВА
-# селектора: 'all' и 'mergeall' заставляли yt-dlp скачать все дорожки сразу,
-# а 'best'/'worst' подменяли выбор пользователя. Это и обход белого списка,
-# и усиление нагрузки, поэтому такие слова отвергаем явно.
-_FORMAT_KEYWORDS = {
-    "all", "mergeall", "best", "worst", "b", "w",
-    "bestvideo", "worstvideo", "bv", "wv",
-    "bestaudio", "worstaudio", "ba", "wa",
-    "bestvideo*", "bv*", "b*",
-}
-
-
 def is_youtube(url: str) -> bool:
     """YouTube: свой IP, свой загрузчик (racefd), отрезок — «по запросу»
     (racefd.SectionPP). Проверяем хост, а не подстроку, чтобы не ловить
     чужие домены."""
     host = (urlparse(url).hostname or "").lower().removeprefix("www.")
     return host in _YT_HOSTS or host.endswith(".youtube.com") or host == "youtu.be"
-
-
-def parse_timecode(s: str) -> float | None:
-    """'90' | '1:30' | '1:02:03' | '1:30.5' -> секунды. Пусто/мусор -> None."""
-    s = (s or "").strip()
-    if not s:
-        return None
-    if not re.fullmatch(r"\d{1,3}(:[0-5]?\d){0,2}(\.\d{1,3})?", s):
-        return None
-    sec = 0.0
-    for part in s.split(":"):
-        sec = sec * 60 + float(part)
-    return sec
-
-
-def parse_clip(from_s: str, to_s: str) -> tuple[float, float | None] | None:
-    """Разобрать отрезок в (start, end) секунд. Пусто -> None. end может быть
-    None («до конца»). Инъекция невозможна: возвращаются только числа."""
-    start = parse_timecode(from_s)
-    end = parse_timecode(to_s)
-    if start is None and end is None:
-        return None
-    if start is None:
-        start = 0.0
-    if end is not None and end <= start:
-        raise ValueError("bad_clip")
-    return start, end
-
-
-def clip_label(start: float, end: float | None) -> str:
-    def fmt_t(x):
-        x = int(x); h, m, s = x // 3600, (x % 3600) // 60, x % 60
-        return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
-    return f"{fmt_t(start)}–{fmt_t(end) if end is not None else 'конец'}"
 
 
 def clip_range_opts(start: float, end: float | None) -> dict:
@@ -300,148 +238,13 @@ def clip_range_opts(start: float, end: float | None) -> dict:
     }
 
 
-def build_from_format_id(format_id: str, container: str = "auto") -> tuple[str, dict, str]:
-    """Точный выбор формата из того, что yt-dlp отдал для этого URL."""
-    fid = (format_id or "").strip()
-    if not _FORMAT_ID_RE.fullmatch(fid):
-        raise ValueError("bad_format_id")
-    if any(part.lower() in _FORMAT_KEYWORDS for part in fid.split("+")):
-        raise ValueError("bad_format_id")
-    extra: dict = {}
-    if "+" in fid:
-        # Связка video+audio всегда требует склейки. mkv принимает любое
-        # сочетание кодеков, поэтому он — безопасный выбор по умолчанию,
-        # когда пользователь смешал произвольные дорожки.
-        extra["merge_output_format"] = (
-            container if container in _MERGE_CONTAINERS else "mkv")
-    return fid, extra, f"формат {fid}"
-
-
-# --- Постобработка: чекбоксы UI -> опции yt-dlp ---
-# Строгий белый список булевых флагов. Всё, чего здесь нет, игнорируется:
-# клиент по-прежнему не может передать произвольную опцию yt-dlp.
-_FEATURE_KEYS = (
-    "embed_subs", "embed_thumbnail", "write_thumbnail", "write_description",
-    "embed_metadata", "embed_chapters", "sponsorblock", "no_merge",
-)
-# Флаги, способные породить более одного файла -> итог упаковываем в ZIP.
-_MULTIFILE_FEATURES = {"write_thumbnail", "write_description", "no_merge"}
-
-_FEATURE_LABELS = {
-    "embed_subs": "субтитры",
-    "embed_thumbnail": "обложка",
-    "write_thumbnail": "обложка-файл",
-    "write_description": "описание",
-    "embed_metadata": "метаданные",
-    "embed_chapters": "главы",
-    "sponsorblock": "без рекламы",
-    "no_merge": "без склейки",
-}
-
-
-def parse_features(data) -> dict:
-    """Булевы флаги постобработки из запроса, только по белому списку."""
-    raw = data if isinstance(data, dict) else {}
-    return {k: True for k in _FEATURE_KEYS if raw.get(k)}
-
-
-# Порядок постпроцессоров (по образцу yt-dlp CLI). Неизвестные ключи —
-# в начало, сохраняя исходный порядок (сортировка устойчивая).
-_PP_ORDER = ("FFmpegExtractAudio", "FFmpegVideoRemuxer", "SponsorBlock", "ModifyChapters",
-             "FFmpegMetadata", "FFmpegEmbedSubtitle", "EmbedThumbnail")
+# --- Флаги сервера исполнителю ---
 
 
 # Флаг в extra: «выбрать по каскаду, скачать дорожки раздельно» (jobrunner).
 SPLIT_KEY = "ytg_split"
 # Флаг в extra: смешанная карусель — к роликам добавить фото поста (jobrunner).
 POST_IMAGES_KEY = "ytg_post_images"
-# Флаг в extra: после загрузки перекодировать под старый телевизор (jobrunner).
-TV_KEY = "ytg_tv"
-# Потолок высоты для «старого ТВ»: у таких экранов 1366×768, больше не нужно.
-TV_MAX_HEIGHT = "720"
-
-
-def apply_features(fmt: str, extra: dict, features: dict,
-                   kind: str) -> tuple[str, dict, str, bool]:
-    """Дополнить (fmt, extra) опциями постобработки.
-
-    Возвращает (fmt, extra, подпись, bundle). extra уже может нести
-    postprocessors (извлечение аудио) и merge_output_format — их дополняем,
-    не затирая. bundle=True, если ожидается несколько файлов (нужен ZIP).
-    """
-    if not features:
-        return fmt, extra, "", False
-    extra = dict(extra)
-    pps = list(extra.get("postprocessors") or [])
-    is_audio = (kind == "audio")
-
-    # Субтитры вшиваем только в видео: в аудиоконтейнер их не положить.
-    if features.get("embed_subs") and not is_audio:
-        extra["writesubtitles"] = True
-        extra["subtitleslangs"] = ["all", "-live_chat"]
-        pps.append({"key": "FFmpegEmbedSubtitle",
-                    "already_have_subtitle": False})
-
-    if features.get("embed_thumbnail"):
-        extra["writethumbnail"] = True
-        # already_have_thumbnail=True -> файл обложки НЕ удаляется после
-        # встраивания; ставим его, только когда обложку просят и отдельным
-        # файлом тоже. Иначе обложка удаляется и остаётся один файл.
-        pps.append({"key": "EmbedThumbnail",
-                    "already_have_thumbnail": bool(features.get("write_thumbnail"))})
-        # В webm обложку не встроить («Supported filetypes for thumbnail
-        # embedding are…» — задача падала на VP9). Как сам yt-dlp: склейку
-        # делаем в mkv, а отдельный webm-файл перепаковываем в mkv.
-        if not is_audio:
-            if extra.get("merge_output_format") == "webm":
-                extra["merge_output_format"] = "mkv"
-            pps.append({"key": "FFmpegVideoRemuxer", "preferedformat": "webm>mkv"})
-
-    # Метаданные и главы — один проход FFmpegMetadata.
-    if features.get("embed_metadata") or features.get("embed_chapters"):
-        pps.append({
-            "key": "FFmpegMetadata",
-            "add_metadata": bool(features.get("embed_metadata")),
-            "add_chapters": True if features.get("embed_chapters") else None,
-        })
-
-    # SponsorBlock: сначала получить сегменты, затем вырезать. Порядок в
-    # списке важен — SponsorBlock должен идти раньше ModifyChapters.
-    if features.get("sponsorblock"):
-        pps.append({"key": "SponsorBlock", "categories": ["sponsor"],
-                    "api": "https://sponsor.ajay.app"})
-        pps.append({"key": "ModifyChapters",
-                    "remove_sponsor_segments": ["sponsor"]})
-
-    # Отдельные файлы обложки/описания.
-    if features.get("write_thumbnail"):
-        extra["writethumbnail"] = True
-    if features.get("write_description"):
-        extra["writedescription"] = True
-
-    # Не объединять аудио/видео. Явная связка a+b без каскада (выбор во «Все
-    # форматы»): '+' -> ',' — yt-dlp скачает дорожки раздельно. В пресетных
-    # каскадах запятая сломала бы запасные варианты ('a+b/c' -> 'a,b/c' =
-    # a и (b или c)), поэтому там — флаг исполнителю (SPLIT_KEY): он выберет
-    # дорожки по каскаду целиком и скачает выбранные раздельно.
-    if features.get("no_merge") and "+" in fmt:
-        if "/" not in fmt:
-            fmt = fmt.replace("+", ",")
-        else:
-            extra[SPLIT_KEY] = True
-        extra.pop("merge_output_format", None)
-
-    if pps:
-        # Порядок как у самого yt-dlp: обложка — последней. Если вставить её
-        # раньше метаданных, ffmpeg перепаковывает Opus/M4A с огромным тегом
-        # картинки и падает («Conversion failed!» на аудио «Оригинал»).
-        order = {k: n for n, k in enumerate(_PP_ORDER)}
-        pps.sort(key=lambda pp: order.get(pp.get("key"), -1))
-        extra["postprocessors"] = pps
-    label = ", ".join(_FEATURE_LABELS[k] for k in _FEATURE_KEYS
-                      if features.get(k))
-    bundle = any(features.get(k) for k in _MULTIFILE_FEATURES)
-    return fmt, extra, label, bundle
 
 
 # Параметры, не влияющие на то, какой это ролик: метки переходов, тайм-коды,
@@ -516,45 +319,6 @@ def canonical_url(url: str) -> str:
         netloc = f"{netloc}:{p.port}"
     scheme = p.scheme if p.scheme in ("http", "https") else "https"
     return urlunparse((scheme, netloc, path or "/", "", query, p.fragment))
-
-
-def _is_public_host(host: str) -> bool:
-    """Резолвим имя и требуем, чтобы ВСЕ адреса были публичными.
-
-    Без этого генерик-экстрактор yt-dlp сходит по любому http(s)-адресу:
-    на метаданные облака (169.254.169.254), на localhost и во внутреннюю
-    сеть хоста. Для публичного сервиса это SSRF.
-    """
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except socket.gaierror:
-        return False
-    if not infos:
-        return False
-    for info in infos:
-        try:
-            ip = ipaddress.ip_address(info[4][0])
-        except ValueError:
-            return False
-        if (ip.is_private or ip.is_loopback or ip.is_link_local
-                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
-            return False
-    return True
-
-
-def validate_url(url: str) -> str:
-    url = (url or "").strip()
-    if not url or len(url) > 2048:
-        raise ValueError("empty_or_too_long")
-    p = urlparse(url)
-    if p.scheme not in ("http", "https") or not p.netloc:
-        raise ValueError("bad_scheme")
-    host = p.hostname
-    if not host:
-        raise ValueError("bad_scheme")
-    if not _is_public_host(host):
-        raise ValueError("private_host")
-    return url
 
 
 # --- Извлечение метаданных без скачивания ---
@@ -703,13 +467,6 @@ def yt_direct_ok() -> bool:
         return ok
 
 
-def yt_direct_state() -> dict:
-    """Для /readyz: последнее известное состояние, без похода в сеть."""
-    r = _yt_reach
-    return {"ok": r.ok, "since": round(r.since) if r.since else None,
-            "checked_age_sec": round(time.time() - r.checked_at) if r.checked_at else None}
-
-
 def yt_egress_fallback(url: str) -> bool:
     """YouTube напрямую не отвечает — эту ссылку надо вести через egress.
 
@@ -753,6 +510,18 @@ def egress_pool_proxy() -> str:
         if _tunnel_alive(proxy):
             return proxy
     return pool[start]
+
+
+def task_proxy(url: str, use_egress: bool) -> str | None:
+    """Прокси загрузки: запасной egress при бане, иначе основной PROXY. YouTube
+    через egress идёт через пул туннелей (racefd раздаёт их потокам): один
+    туннель провайдер режет до ~300 КБ/с."""
+    if use_egress:
+        if config.EGRESS_POOL and is_youtube(url):
+            return egress_pool_proxy()
+        if config.EGRESS_PROXY:
+            return config.EGRESS_PROXY
+    return config.PROXY or None
 
 
 def is_youtube_list(url: str) -> bool:
@@ -850,10 +619,16 @@ _INFO_DROP = ("automatic_captions", "heatmap")
 
 
 def _cache_key(url: str) -> str:
+    """Приведённая ссылка — только там, где в ней есть идентификатор ролика. У
+    прочих сайтов она теряет параметры вроде key, hash, token, и два разных
+    ролика стали бы одним (то же правило — cacheKey в server/urls.go)."""
     try:
-        return canonical_url(url)
+        c = canonical_url(url)
     except Exception:                      # noqa: BLE001
         return url
+    if c.startswith(("https://www.youtube.com/watch?v=", "https://vkvideo.ru/video")):
+        return c
+    return url.strip()
 
 
 # Итог выбора формата при разборе (по умолчанию 'bv*+ba'): yt-dlp кладёт
@@ -1103,639 +878,6 @@ def probe(url: str) -> dict:
     }
 
 
-# --- Модель задачи ---
-# Незавершённые статусы: задача ещё может дать файл, её файлы трогать нельзя.
-ACTIVE_STATUSES = ("queued", "preparing", "downloading", "processing")
-
-
-@dataclass
-class Task:
-    id: str
-    url: str
-    title: str
-    fmt: str                     # селектор формата (уже провалидирован)
-    extra: dict                  # доп. опции yt-dlp (merge/postprocessors)
-    label: str                   # человекочитаемая подпись выбора
-    thumbnail: str | None = None
-    bundle: bool = False         # упаковать несколько файлов в один ZIP
-    is_live: bool = False        # запись идущего эфира: стоп сохраняет записанное
-    images_mode: bool = False    # скачать фото из поста-галереи (без видео)
-    use_egress: bool = False     # качать через запасной egress-прокси (бан)
-    clip: tuple | None = None    # (start,end) для пост-обрезки ffmpeg (YouTube)
-    # Размер ролика в лучшем качестве (из разбора) — для публичной ленты.
-    # Свойство ролика, а не выбора этого человека (формат, отрезок, MP3).
-    video_size: int | None = None
-    playlist: int = 0            # >0 — плейлист архивом: сколько роликов качать
-    status: str = "queued"       # queued|preparing|downloading|processing|finished|error|cancelled
-    phase: str | None = None     # до первых байт: connect | bypass (для подписи в UI)
-    percent: float | None = None
-    speed: float | None = None
-    eta: int | None = None
-    total_bytes: int | None = None
-    filename: str | None = None      # безопасный basename на диске: <id>.<ext>
-    display_name: str | None = None  # красивое имя для пользователя (с кириллицей)
-    filesize: int | None = None
-    error: str | None = None
-    created_at: float = field(default_factory=time.time)
-    served_at: float | None = None      # когда пользователь забрал файл
-    completed: bool = False             # on_complete уже вызывали
-    # Метрики производительности для статистики (тайминги, движок). Без
-    # ссылок: домен и числа, см. stats.record_perf.
-    metrics: dict = field(default_factory=dict)
-    cancel: threading.Event = field(default_factory=threading.Event)
-
-    def public(self) -> dict:
-        return {
-            "id": self.id,
-            "url": self.url,
-            "title": self.title,
-            "label": self.label,
-            "thumbnail": self.thumbnail,
-            "is_live": self.is_live,
-            "status": self.status,
-            "phase": self.phase,
-            "percent": self.percent,
-            "speed": self.speed,
-            "eta": self.eta,
-            "filename": self.display_name,
-            "filesize": self.filesize,
-            "error": self.error,
-            "created_at": self.created_at,
-        }
-
-
-class DownloadManager:
-    def __init__(self) -> None:
-        self.tasks: dict[str, Task] = {}
-        # Вызывается при завершении задачи (любым исходом). Нужен для
-        # обезличенных счётчиков; сам менеджер о статистике ничего не знает.
-        self.on_complete = None
-        self.lock = threading.Lock()
-        # Очередь с постоянным пулом вместо потока на задачу.
-        # Раньше каждая задача поднимала свой поток, который до получаса ждал
-        # на семафоре: шесть запусков в минуту с одного адреса давали около
-        # 180 висящих потоков при TasksMax=256, и сервис ложился с двух IP.
-        # Время последнего УСПЕШНОГО прохода уборщика. Нужно для /readyz:
-        # если уборщик тихо умер, файлы перестанут удаляться, диск заполнится,
-        # и без этого признака поломка будет невидима.
-        self.last_janitor_ok = time.time()
-        # Вытеснение по квоте зовут и уборщик, и каждый запрос на загрузку:
-        # без блокировки два потока считали бы один и тот же перебор и
-        # удаляли вдвое больше нужного.
-        self._evict_lock = threading.Lock()
-        self.queue: queue.Queue = queue.Queue(maxsize=config.QUEUE_MAX)
-        for _ in range(config.MAX_CONCURRENT_DOWNLOADS):
-            threading.Thread(target=self._worker, daemon=True).start()
-        config.DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-        self._sweep_orphans()
-        self._start_janitor()
-
-    def _sweep_orphans(self) -> None:
-        """Подмести файлы, оставшиеся от прошлого запуска.
-
-        Состояние задач живёт только в памяти процесса, поэтому после
-        перезапуска ни один файл в каталоге никому не принадлежит —
-        забрать его всё равно уже нельзя. Без этого мусор копится до
-        срабатывания TTL.
-        """
-        freed = 0
-        for p in config.DOWNLOAD_DIR.iterdir():
-            if p.is_file() and p.name != ".gitkeep":
-                try:
-                    freed += p.stat().st_size
-                    p.unlink()
-                except OSError:
-                    pass
-        if freed:
-            print(f"[janitor] подметено осиротевших файлов: "
-                  f"{freed / 1048576:.0f} МБ", flush=True)
-
-    # ---- очистка старых файлов/задач и контроль квоты ----
-    def _dir_size_mb(self) -> float:
-        total = 0
-        for p in config.DOWNLOAD_DIR.glob("**/*"):
-            if p.is_file():
-                try:
-                    total += p.stat().st_size
-                except OSError:
-                    pass
-        return total / (1024 * 1024)
-
-    def _janitor_pass(self) -> None:
-        now = time.time()
-
-        # 1) файлы, которые пользователь уже забрал -> удалить после grace-периода
-        if config.DELETE_AFTER_SERVE:
-            with self.lock:
-                served = [t for t in self.tasks.values()
-                          if t.served_at and t.filename
-                          and now - t.served_at >= config.SERVED_GRACE_SEC]
-            for t in served:
-                p = config.DOWNLOAD_DIR / t.filename
-                try:
-                    if p.is_file():
-                        p.unlink()
-                except OSError:
-                    pass
-                t.status = "served"
-                t.filename = None
-
-        # 2) страховочное удаление файлов, которые так и не забрали
-        # Файлы задач, которые прямо сейчас качаются, трогать нельзя:
-        # загрузка длиннее FILE_TTL теряла из-под yt-dlp уже скачанную
-        # дорожку и падала после часов работы.
-        with self.lock:
-            live = {t.id for t in self.tasks.values()
-                    if t.status in ACTIVE_STATUSES}
-
-        cutoff = now - config.FILE_TTL_MINUTES * 60
-        for p in config.DOWNLOAD_DIR.iterdir():
-            if any(p.name.startswith(tid) for tid in live):
-                continue
-            # .gitkeep исключён и при подметании на старте: без этого
-            # маркер каталога удалялся по TTL, и каталог переставал
-            # восстанавливаться из репозитория.
-            if p.is_file() and p.name != ".gitkeep":
-                try:
-                    if p.stat().st_mtime < cutoff:
-                        p.unlink()
-                except OSError:
-                    pass
-
-        # 3) папка всё ещё выше квоты -> вытеснить старые готовые файлы
-        self._evict_for_quota()
-
-        # снять старые карточки задач (только в памяти)
-        tcut = now - config.TASK_TTL_MINUTES * 60
-        stuck: list[Task] = []
-        with self.lock:
-            for t in list(self.tasks.values()):
-                if t.created_at >= tcut:
-                    continue
-                if t.status in ("finished", "error", "cancelled", "served"):
-                    self.tasks.pop(t.id, None)
-                elif t.created_at < now - config.STUCK_TASK_SEC:
-                    # Зависшая задача (умер воркер, встал постпроцессинг)
-                    # раньше не выселялась НИКОГДА: карточки копились до
-                    # TASKS_MAX, и сервис отвечал вечным «перегружен».
-                    was = t.status
-                    # Флаг отмены обязателен: без него воркер продолжал
-                    # работать, вечно занимал слот из трёх, а уборщик на
-                    # следующем проходе сносил файлы у него из-под рук —
-                    # и по завершении ссылка всё равно уходила в ленту.
-                    t.cancel.set()
-                    t.error = "Задача не завершилась и была снята"
-                    t.status = "error"
-                    stuck.append(t)
-                    logging.warning("снята зависшая задача, была в статусе %s", was)
-
-        # on_complete зовём ВНЕ блокировки: он ходит в БД.
-        for t in stuck:
-            if self.on_complete:
-                try:
-                    self.on_complete(t)
-                except Exception:
-                    logging.exception("не удалось учесть снятую задачу")
-
-    def _start_janitor(self) -> None:
-        def loop():
-            fails = 0
-            while True:
-                time.sleep(config.JANITOR_INTERVAL_SEC)
-                try:
-                    self._janitor_pass()
-                    fails = 0
-                    self.last_janitor_ok = time.time()
-                    # Заодно держим свежим «YouTube напрямую отвечает?»:
-                    # поломку видно в журнале и без посетителей, а разбор
-                    # ссылки не ждёт проверку сам.
-                    if config.YT_REACH_CHECK:
-                        yt_direct_ok()
-                except Exception:
-                    # Молчать нельзя: если уборщик умер (например, каталог
-                    # стал недоступен на запись), файлы перестают удаляться,
-                    # диск заполняется — и в журнале при этом пусто.
-                    fails += 1
-                    if fails in (1, 10) or fails % 100 == 0:
-                        logging.exception("уборщик не смог отработать "
-                                          "(подряд неудач: %d)", fails)
-        threading.Thread(target=loop, daemon=True).start()
-
-    def _evict_for_quota(self) -> float:
-        """Папка упёрлась в квоту — удалить самые старые готовые файлы.
-
-        Возвращает размер папки в МБ после вытеснения.
-
-        Раньше квота умела только отказывать: готовый файл ждал своего срока
-        (SERVED_GRACE_SEC после выдачи, FILE_TTL_MINUTES без неё), и девять
-        роликов за 12 минут закрыли сервис для всех при 947 ГБ свободного
-        диска (10.10.2026). Теперь лежащие файлы — кэш: новая загрузка
-        важнее старого файла.
-
-        Порядок: ничьи файлы, затем отлежавшие EVICT_MIN_AGE_SEC, затем
-        свежие; при прочих равных забранный уходит раньше незабранного,
-        старый — раньше нового. Срок — предпочтение, а не запрет: иначе
-        всплеск свежих файлов снова давал бы отказ. Не трогаются только
-        файлы идущих загрузок, так что отказ остаётся лишь тогда, когда
-        квоту занимают они сами.
-
-        Идущую отдачу удаление не рвёт: открытый файл живёт до закрытия
-        дескриптора. Ломается только докачка по Range.
-        """
-        with self._evict_lock:
-            used = self._dir_size_mb() * 1048576
-            need = used - config.DISK_QUOTA_MB * 1048576
-            if need < 0:
-                return used / 1048576
-
-            now = time.time()
-            with self.lock:
-                tasks = list(self.tasks.values())
-            live = {t.id for t in tasks if t.status in ACTIVE_STATUSES}
-            owners = {t.filename: t for t in tasks if t.filename}
-
-            ranked = []
-            for p in config.DOWNLOAD_DIR.iterdir():
-                if not p.is_file() or p.name == ".gitkeep":
-                    continue
-                if any(p.name.startswith(tid) for tid in live):
-                    continue
-                try:
-                    st = p.stat()
-                except OSError:
-                    continue
-                t = owners.get(p.name)
-                if t is None:
-                    order = (0, 0, st.st_mtime)
-                else:
-                    # Забранному срок идёт от выдачи, незабранному — от готовности.
-                    since = t.served_at or st.st_mtime
-                    fresh = now - since < config.EVICT_MIN_AGE_SEC
-                    order = (2 if fresh else 1, 0 if t.served_at else 1, since)
-                ranked.append((order, st.st_size, p, t))
-            ranked.sort(key=lambda r: r[0])
-
-            freed = count = 0
-            for _, size, p, t in ranked:
-                if freed > need:
-                    break
-                try:
-                    p.unlink()
-                except OSError:
-                    continue
-                freed += size
-                count += 1
-                # Забранный файл закрываем так же, как уборщик по сроку.
-                # Незабранный оставляем «готовым»: /file ответит 410
-                # «Файл удалён с сервера», а не «уже забран».
-                if t is not None and t.served_at:
-                    t.status = "served"
-                    t.filename = None
-            if count:
-                print(f"[janitor] квота: вытеснено файлов: {count}, "
-                      f"{freed / 1048576:.0f} МБ", flush=True)
-            return (used - freed) / 1048576
-
-    def quota_exceeded(self) -> bool:
-        """Своя квота ИЛИ нехватка места на разделе хоста.
-
-        Перед отказом по квоте вытесняются старые готовые файлы.
-        """
-        if self._evict_for_quota() >= config.DISK_QUOTA_MB:
-            return True
-        try:
-            free_mb = shutil.disk_usage(config.DOWNLOAD_DIR).free / 1048576
-        except OSError:
-            return False
-        return free_mb < config.MIN_FREE_DISK_MB
-
-    # ---- запуск задачи ----
-    def create(self, url: str, fmt: str, extra: dict, label: str,
-               title: str, thumbnail: str | None, bundle: bool = False,
-               is_live: bool = False, images_mode: bool = False,
-               use_egress: bool = False, clip: tuple | None = None,
-               playlist: int = 0) -> Task:
-        # Идентификатор — единственное, что защищает чужой файл от выдачи,
-        # поэтому берём его целиком, а не первые 12 символов.
-        task = Task(id=uuid.uuid4().hex, url=url, title=title,
-                    fmt=fmt, extra=extra, label=label, thumbnail=thumbnail,
-                    bundle=bundle, is_live=is_live, images_mode=images_mode,
-                    use_egress=use_egress, clip=clip, playlist=playlist)
-        if not (images_mode or playlist or is_live):
-            task.video_size = video_size(cached_info(url, use_egress), url)
-        with self.lock:
-            if len(self.tasks) >= config.TASKS_MAX:
-                raise Overloaded("too_many_tasks")
-            self.tasks[task.id] = task
-        try:
-            self.queue.put_nowait(task)
-        except queue.Full:
-            with self.lock:
-                self.tasks.pop(task.id, None)
-            raise Overloaded("queue_full") from None
-        return task
-
-    def _worker(self) -> None:
-        while True:
-            try:
-                task = self.queue.get()
-            except BaseException:                  # noqa: BLE001
-                logging.exception("воркер не смог взять задачу")
-                time.sleep(1)
-                continue
-            try:
-                self._run(task)
-            except BaseException:                  # noqa: BLE001
-                # Именно BaseException: при Exception поток воркера умирал
-                # молча, пул усыхал до нуля, и сервис отвечал вечным
-                # «Сервис перегружен» до перезапуска.
-                logging.exception("сбой воркера загрузки")
-                try:
-                    task.status, task.error = "error", "Внутренняя ошибка"
-                    if self.on_complete:
-                        self.on_complete(task)
-                except BaseException:              # noqa: BLE001
-                    pass
-            finally:
-                self.queue.task_done()
-
-    def mark_served(self, task: "Task") -> bool:
-        """Отметить первую выдачу файла. True — если это именно первая.
-
-        Проверка и установка обязаны быть атомарны: браузеры и менеджеры
-        загрузок шлют параллельные Range-запросы, и раздельные проверка с
-        присваиванием кратно завышали публичную статистику.
-        """
-        with self.lock:
-            if task.served_at is not None:
-                return False
-            task.served_at = time.time()
-            return True
-
-    def pending(self) -> int:
-        return self.queue.qsize()
-
-    def health(self) -> dict:
-        """Фактическое состояние: диск, очередь, задачи, уборщик."""
-        try:
-            usage = shutil.disk_usage(config.DOWNLOAD_DIR)
-            free_mb = round(usage.free / 1048576)
-        except OSError:
-            free_mb = None
-        with self.lock:
-            tasks = list(self.tasks.values())
-        active = sum(1 for t in tasks if t.status in ("preparing", "downloading", "processing"))
-        return {
-            "free_disk_mb": free_mb,
-            "downloads_mb": round(self._dir_size_mb(), 1),
-            "tasks_total": len(tasks),
-            "tasks_active": active,
-            "queue_pending": self.pending(),
-            "janitor_age_sec": round(time.time() - self.last_janitor_ok),
-        }
-
-    def get(self, tid: str) -> Task | None:
-        with self.lock:
-            return self.tasks.get(tid)
-
-    def list(self) -> list[dict]:
-        with self.lock:
-            return [t.public() for t in
-                    sorted(self.tasks.values(), key=lambda t: t.created_at, reverse=True)]
-
-    def cancel(self, tid: str) -> bool:
-        t = self.get(tid)
-        if t and t.status in ACTIVE_STATUSES:
-            t.cancel.set()
-            # Обычная загрузка отменяется сразу: пользователь видит «Отменено»
-            # мгновенно, а процесс добивает сторож в _execute. Эфир — нет:
-            # для него «стоп» значит «сохранить записанное», итог будет позже.
-            if not t.is_live:
-                t.status = "cancelled"
-            return True
-        return False
-
-    # ---- выполнение задачи в отдельном процессе ----
-    def _task_proxy(self, task: Task) -> str | None:
-        """Прокси для задачи: запасной egress при бане, иначе основной PROXY.
-        YouTube через egress идёт через пул туннелей (racefd раздаёт их
-        потокам): один туннель провайдер режет до ~300 КБ/с."""
-        if task.use_egress:
-            if config.EGRESS_POOL and is_youtube(task.url):
-                return egress_pool_proxy()
-            if config.EGRESS_PROXY:
-                return config.EGRESS_PROXY
-        return config.PROXY or None
-
-    def _spec(self, task: Task) -> dict:
-        return {
-            "id": task.id, "url": task.url, "title": task.title,
-            "fmt": task.fmt, "extra": task.extra, "is_live": task.is_live,
-            "images_mode": task.images_mode, "bundle": task.bundle,
-            "proxy": self._task_proxy(task),
-            "clip": list(task.clip) if task.clip else None,
-            "playlist": task.playlist,
-            # Готовый разбор из «Проверить»: без повторного разбора ролика.
-            "info": (None if task.is_live or task.images_mode
-                     else cached_info(task.url, task.use_egress)),
-        }
-
-    def _spawn(self, task: Task) -> subprocess.Popen:
-        # Своя группа процессов: при жёсткой остановке сигнал получает и
-        # ffmpeg, запущенный yt-dlp, а не только сам исполнитель.
-        return subprocess.Popen(
-            [sys.executable, "-m", "jobrunner"],
-            cwd=str(config.BASE_DIR),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None,
-            start_new_session=True, text=True, encoding="utf-8", bufsize=1,
-        )
-
-    @staticmethod
-    def _kill_group(proc: subprocess.Popen, sig: int) -> None:
-        try:
-            os.killpg(proc.pid, sig)
-        except (ProcessLookupError, PermissionError):
-            pass
-
-    def _apply_event(self, task: Task, ev: dict) -> dict | None:
-        """Применить событие исполнителя к задаче. Возвращает итог (done)."""
-        kind = ev.get("ev")
-        now = time.monotonic()
-        tm = task.metrics
-        if task.cancel.is_set() and not task.is_live:
-            # Отменённая задача: запоздалые события процесса статус не меняют.
-            return ev if kind == "done" else None
-        if kind == "status" and ev.get("status") in ("preparing", "downloading",
-                                                     "processing"):
-            task.status = ev["status"]
-            if task.status == "downloading":
-                tm.setdefault("_first_byte", now)
-                tm["_dl_end"] = now
-        elif kind == "phase" and ev.get("phase") in ("connect", "bypass"):
-            task.phase = ev["phase"]
-        elif kind == "progress":
-            if (ev.get("percent") or 0) > 0:
-                task.phase = None                  # пошли байты — фаза не нужна
-            if task.status == "downloading":
-                tm.setdefault("_first_byte", now)
-                tm["_dl_end"] = now
-            for key in ("percent", "speed", "eta"):
-                setattr(task, key, ev.get(key))
-            task.total_bytes = ev.get("total")
-        elif kind == "done":
-            return ev
-        return None
-
-    def _execute(self, task: Task) -> dict:
-        """Запустить исполнителя и сопровождать его до конца.
-
-        Сторожит три вещи: отмену пользователем (SIGTERM, затем SIGKILL
-        группы), отсутствие прогресса дольше STALL_SEC (источник завис) и
-        общее время обработки. Возвращает итоговое событие done.
-        """
-        task.metrics["_spawned"] = time.monotonic()
-        proc = self._spawn(task)
-        try:
-            proc.stdin.write(json.dumps(self._spec(task), ensure_ascii=False) + "\n")
-            proc.stdin.close()
-        except (BrokenPipeError, OSError):
-            pass
-        sel = selectors.DefaultSelector()
-        sel.register(proc.stdout, selectors.EVENT_READ)
-        last_activity = time.monotonic()
-        term_sent_at: float | None = None
-        killed_reason: str | None = None
-        result: dict | None = None
-        try:
-            while True:
-                if sel.select(timeout=0.2):
-                    line = proc.stdout.readline()
-                    if not line:
-                        break                                  # EOF: процесс вышел
-                    try:
-                        ev = json.loads(line)
-                    except ValueError:
-                        continue
-                    last_activity = time.monotonic()
-                    done = self._apply_event(task, ev)
-                    if done is not None:
-                        result = done
-                now = time.monotonic()
-                # Отмена: сначала просим (эфир успеет сохранить записанное),
-                # не послушался — останавливаем принудительно.
-                if task.cancel.is_set() and term_sent_at is None:
-                    # Эфир просим остановиться мягко — он сохранит записанное.
-                    # Обычную загрузку останавливаем сразу: ждать нечего, файлы
-                    # всё равно удаляются.
-                    self._kill_group(proc, signal.SIGTERM if task.is_live else signal.SIGKILL)
-                    term_sent_at = now
-                elif term_sent_at is not None and now - term_sent_at > config.CANCEL_GRACE_SEC:
-                    self._kill_group(proc, signal.SIGKILL)
-                    killed_reason = killed_reason or "cancel"
-                # Сторож зависаний. Пока идёт склейка/перекодирование, событий
-                # нет законно, поэтому у этой фазы свой, больший предел.
-                limit = (config.PROCESSING_TIMEOUT_SEC if task.status == "processing"
-                         else config.STALL_SEC)
-                if term_sent_at is None and now - last_activity > limit:
-                    task.error = ("Источник перестал отдавать данные — "
-                                  "попробуйте ещё раз позже")
-                    task.cancel.set()
-                    killed_reason = "stall"
-        finally:
-            sel.close()
-            try:
-                proc.wait(timeout=config.CANCEL_GRACE_SEC)
-            except subprocess.TimeoutExpired:
-                self._kill_group(proc, signal.SIGKILL)
-                proc.wait()
-            # Процесс мог выйти, а его ffmpeg — ещё нет.
-            self._kill_group(proc, signal.SIGKILL)
-            proc.stdout.close()
-
-        if result is not None:
-            return result
-        if killed_reason == "stall":
-            return {"status": "error", "error": task.error}
-        if task.cancel.is_set():
-            # Остановлен без итога: для эфира сохраняем записанное.
-            if task.is_live and not task.error:
-                saved = finalize_partial(task.id)
-                if saved:
-                    return {"status": "finished", "filename": os.path.basename(saved)}
-            return {"status": "error", "error": task.error} if task.error \
-                else {"status": "cancelled"}
-        logging.error("исполнитель задачи завершился без итога (код %s, %s)",
-                      proc.returncode, _host_of(task.url))
-        return {"status": "error", "error": "Внутренняя ошибка, попробуйте ещё раз"}
-
-    def _run(self, task: Task) -> None:
-        task.metrics["queue_ms"] = int((time.time() - task.created_at) * 1000)
-        try:
-            if task.cancel.is_set():
-                task.status = "cancelled"
-                return
-            result = self._execute(task)
-            task.metrics.update(result.get("metrics") or {})
-            status = result.get("status")
-            if task.playlist and result.get("pl_done") is not None:
-                task.label = f"{task.label} · скачано {result['pl_done']} из {task.playlist}"
-            # Отмена могла прийти уже после последнего события. Публиковать
-            # такую загрузку нельзя: пользователь нажал «Отмена» и получил
-            # подтверждение.
-            if task.cancel.is_set() and not task.is_live and not task.error:
-                status = "cancelled"
-            if status == "finished":
-                path = safe_download_path(result.get("filename") or "")
-                if path is None or not path.name.startswith(task.id):
-                    task.error, task.status = "Файл не найден после скачивания", "error"
-                    return
-                task.filename = path.name                     # <id>.<ext>
-                task.display_name = pretty_filename(task.title, path.suffix)
-                task.filesize = path.stat().st_size
-                task.percent = 100
-                task.status = "finished"
-            elif status == "cancelled":
-                task.status = "cancelled"
-            else:
-                # Текст ПЕРЕД статусом: клиент закрывает поток по терминальному
-                # статусу и успевал прочитать «Ошибка: » без причины.
-                task.error = result.get("error") or task.error or "Ошибка скачивания"
-                task.status = "error"
-        except Exception:                                      # noqa: BLE001
-            task.error = "Внутренняя ошибка, попробуйте другой формат"
-            task.status = "error"
-            logging.exception("внутренний сбой задачи (%s)", _host_of(task.url))
-        finally:
-            task.completed = True
-            self._finish_metrics(task)
-            # Уборка на ВСЕХ путях выхода: мусор от сбоев считается в квоте,
-            # и иначе сервис начинал отвечать «нет места» здоровым людям.
-            if task.status != "finished":
-                cleanup_partials(task.id)
-            if self.on_complete:
-                try:
-                    self.on_complete(task)
-                except Exception:      # статистика не должна ломать загрузку
-                    pass
-
-
-    @staticmethod
-    def _finish_metrics(task: Task) -> None:
-        """Свести тайминги задачи в миллисекунды (служебные отметки — прочь)."""
-        tm = task.metrics
-        end = time.monotonic()
-        spawned = tm.pop("_spawned", None)
-        first = tm.pop("_first_byte", None)
-        dl_end = tm.pop("_dl_end", None)
-        ms = lambda a, b: int((b - a) * 1000) if a is not None and b is not None else None  # noqa: E731
-        tm["prepare_ms"] = ms(spawned, first)             # до первого байта
-        tm["download_ms"] = ms(first, dl_end)
-        tm["process_ms"] = ms(dl_end, end)                # склейка, MP3, обрезка
-        tm["total_ms"] = ms(spawned, end)
-        if task.filesize and tm["download_ms"]:
-            tm["avg_speed"] = int(task.filesize / max(tm["download_ms"], 1) * 1000)
-
-
 # ---- файлы задачи на диске ----
 _PARTIAL_SUFFIXES = {".part", ".ytdl", ".temp"}
 
@@ -1877,15 +1019,6 @@ def task_files(tid: str) -> list[Path]:
             and ".part-" not in p.name]
 
 
-def cleanup_partials(tid: str) -> None:
-    """Удалить все файлы задачи: имена начинаются с её id."""
-    for p in config.DOWNLOAD_DIR.glob(f"{tid}.*"):
-        try:
-            p.unlink()
-        except OSError:
-            pass
-
-
 def finalize_partial(tid: str) -> str | None:
     """Превратить прерванную запись эфира в готовый файл: берём самый
     крупный кусок и снимаем суффикс .part (MPEG-TS остаётся проигрываемым)."""
@@ -1909,10 +1042,6 @@ def finalize_partial(tid: str) -> str | None:
         except OSError:
             return str(best)
     return str(best)
-
-
-class Overloaded(Exception):
-    """Очередь или таблица задач переполнены."""
 
 
 class _QuietLogger:
@@ -1942,7 +1071,7 @@ class _QuietLogger:
         # недостаточно: yt-dlp подставляет в сообщение идентификатор,
         # выкроенный из пути, и в нём может оказаться токен из адреса
         # (проверено на реальной ссылке). Домен и класс ошибки пишутся
-        # отдельно в _run — этого хватает для диагностики.
+        # отдельно (jobrunner) — этого хватает для диагностики.
         pass
 
 
@@ -1996,21 +1125,3 @@ def pretty_filename(title: str, ext: str) -> str:
     if not name:
         name = "видео"
     return name[:120] + ext
-
-
-def safe_download_path(basename: str) -> Path | None:
-    """Защита от path traversal при отдаче файла.
-
-    Имя на диске мы генерируем сами (<id>.<ext>), но проверку оставляем:
-    полагаемся на разрешение реального пути, а не на поиск подстроки '..' —
-    та отвергала легитимные имена (например, заголовок, кончающийся на '..').
-    """
-    if not basename or "\x00" in basename:
-        return None
-    if os.path.basename(basename) != basename:   # любые разделители пути
-        return None
-    root = config.DOWNLOAD_DIR.resolve()
-    target = (root / basename).resolve()
-    if target.parent != root:                    # только прямой потомок
-        return None
-    return target if target.is_file() else None

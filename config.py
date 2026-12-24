@@ -1,4 +1,8 @@
-"""Конфигурация сервиса. Значения переопределяются переменными окружения."""
+"""Настройки движка (разбор и загрузка). Значения — из переменных окружения.
+
+Настройки сервера (очередь, сроки, лимиты, статистика) — в server/config.go.
+Общие для обоих переменные называются одинаково и имеют одно умолчание.
+"""
 import os
 from pathlib import Path
 
@@ -7,18 +11,6 @@ DOWNLOAD_DIR = Path(os.environ.get("YTG_DOWNLOAD_DIR", BASE_DIR / "downloads"))
 # Каталог для служебных данных (обезличенные счётчики). Вынесен отдельно,
 # потому что systemd монтирует остальной проект только на чтение.
 DATA_DIR = Path(os.environ.get("YTG_DATA_DIR", BASE_DIR / "data"))
-
-# Сеть
-HOST = os.environ.get("YTG_HOST", "127.0.0.1")
-PORT = int(os.environ.get("YTG_PORT", "8090"))
-
-# Публичный сервис -> защита от абуза
-MAX_CONCURRENT_DOWNLOADS = int(os.environ.get("YTG_MAX_CONCURRENT", "3"))
-# Глубина очереди ожидания и потолок на число карточек задач в памяти.
-# Оба — защита от переполнения: переполнить память или число потоков
-# не должно получаться в принципе.
-QUEUE_MAX = int(os.environ.get("YTG_QUEUE_MAX", "50"))
-TASKS_MAX = int(os.environ.get("YTG_TASKS_MAX", "500"))
 
 # Параллельная загрузка фрагментов (DASH/HLS — то, чем отдаёт YouTube).
 # Без этого фрагменты тянутся строго по одному, и скорость упирается в
@@ -29,14 +21,6 @@ TASKS_MAX = int(os.environ.get("YTG_TASKS_MAX", "500"))
 # а не снижение параллельности (при 4 скорость падала вдвое).
 CONCURRENT_FRAGMENTS = int(os.environ.get("YTG_CONCURRENT_FRAGMENTS", "8"))
 
-# Каждая загрузка идёт в отдельном процессе (jobrunner). Пределы его сторожа:
-# сколько ждать прогресса, прежде чем счесть источник зависшим (ретраи
-# yt-dlp при этом уже исчерпаны или бесполезны); сколько может длиться
-# склейка/перекодирование без событий; сколько ждать мягкой остановки,
-# прежде чем добить процесс вместе с ffmpeg.
-STALL_SEC = int(os.environ.get("YTG_STALL_SEC", "180"))
-PROCESSING_TIMEOUT_SEC = int(os.environ.get("YTG_PROCESSING_TIMEOUT_SEC", "3600"))
-CANCEL_GRACE_SEC = int(os.environ.get("YTG_CANCEL_GRACE_SEC", "15"))
 # Файлы с googlevideo качать своим параллельным загрузчиком (racefd):
 # DPI пропускает лишь часть соединений, и много коротких попыток находят
 # живые за секунды. Выключатель — на случай, если он начнёт мешать.
@@ -94,75 +78,7 @@ MAX_FILESIZE_MB = int(os.environ.get("YTG_MAX_FILESIZE_MB", "2048"))   # пот�
 # и режется потом (jobrunner.trim_file) — для этого отката свой потолок на
 # целый ролик. Результат — по-прежнему не больше MAX_FILESIZE_MB.
 CLIP_SOURCE_MAX_MB = int(os.environ.get("YTG_CLIP_SOURCE_MAX_MB", "4096"))
-# Плейлист архивом: не больше стольких роликов за раз (архив целиком — в
-# пределах MAX_FILESIZE_MB). Больше — и разборы подряд грозят антиботом YouTube.
-PLAYLIST_DL_MAX = int(os.environ.get("YTG_PLAYLIST_DL_MAX", "50"))
 MAX_DURATION_SEC = int(os.environ.get("YTG_MAX_DURATION_SEC", str(4 * 3600)))  # 4 часа
 DISK_QUOTA_MB = int(os.environ.get("YTG_DISK_QUOTA_MB", "5120"))       # 5 ГБ на всю папку
-# Сервис живёт на Proxmox-хосте: мало оставить место себе, нужно не съесть
-# его у гипервизора. Если на разделе свободно меньше — новые загрузки не
-# принимаются, независимо от квоты выше.
+# Меньше свободного места на разделе — загрузка прерывается.
 MIN_FREE_DISK_MB = int(os.environ.get("YTG_MIN_FREE_DISK_MB", "10240"))  # 10 ГБ
-# Когда папка упирается в квоту, готовые файлы вытесняются, начиная со
-# старых (downloader._evict_for_quota). Файл моложе этого срока уходит в
-# последнюю очередь: человеку нужно время нажать «Сохранить» и докачать.
-# Это предпочтение, а не запрет — свежие тоже удаляются, если иначе новая
-# загрузка получила бы отказ.
-EVICT_MIN_AGE_SEC = int(os.environ.get("YTG_EVICT_MIN_AGE_SEC", "300"))
-
-# --- Приватность: сервер не хранит ничего ---
-# Файл удаляется после того, как пользователь его забрал.
-DELETE_AFTER_SERVE = os.environ.get("YTG_DELETE_AFTER_SERVE", "1") == "1"
-# Отсрочка после начала выдачи: запас на докачку по Range и повторный клик.
-SERVED_GRACE_SEC = int(os.environ.get("YTG_SERVED_GRACE_SEC", "1800"))
-# Как часто работает уборщик.
-JANITOR_INTERVAL_SEC = int(os.environ.get("YTG_JANITOR_INTERVAL_SEC", "30"))
-# Жёсткий потолок: ни один файл не живёт на сервере дольше этого,
-# независимо от того, забрали его или нет. Отсчёт — от готовности файла.
-# 2 часа: за это время файл в 2 ГБ (наш потолок) успевает скачаться даже
-# на 2,3 Мбит/с. Общий объём ограничивает не время, а квота DISK_QUOTA_MB.
-FILE_TTL_MINUTES = int(os.environ.get("YTG_FILE_TTL_MINUTES", "120"))
-# Карточки задач держатся в памяти недолго и нигде не персистятся.
-# Срок заведомо больше FILE_TTL_MINUTES: карточка отсчитывается от создания
-# задачи, а файл — от окончания скачивания, поэтому при равных значениях
-# карточка истекала раньше файла ровно на длительность загрузки, и файл
-# оставался на диске недостижимым, занимая квоту.
-TASK_TTL_MINUTES = int(os.environ.get("YTG_TASK_TTL_MINUTES", "240"))
-# Не писать URL/IP пользователей в логи.
-QUIET_ACCESS_LOG = os.environ.get("YTG_QUIET_ACCESS_LOG", "1") == "1"
-
-# Rate limiting (простое, in-memory, на IP)
-RATE_WINDOW_SEC = int(os.environ.get("YTG_RATE_WINDOW_SEC", "60"))
-RATE_MAX_INFO = int(os.environ.get("YTG_RATE_MAX_INFO", "20"))         # запросов /api/info за окно
-RATE_MAX_DOWNLOAD = int(os.environ.get("YTG_RATE_MAX_DOWNLOAD", "6"))  # запусков загрузки за окно
-
-# Заголовки, которым доверяем реальный IP (за reverse-proxy)
-TRUST_PROXY = os.environ.get("YTG_TRUST_PROXY", "1") == "1"
-
-# Максимальный срок одного SSE-соединения. Каждое занимает поток gunicorn,
-# поэтому рвём его принудительно — EventSource переподключится сам.
-SSE_MAX_SECONDS = int(os.environ.get("YTG_SSE_MAX_SECONDS", "900"))
-
-# --- Публичная лента «что скачивают» ---
-# Храним ТОЛЬКО адрес ролика, дату и счётчик. Ни названия, ни обложки:
-# их подтягивает браузер напрямую с источника.
-FEED_ENABLED = os.environ.get("YTG_FEED_ENABLED", "1") == "1"
-FEED_PAGE_SIZE = int(os.environ.get("YTG_FEED_PAGE_SIZE", "50"))
-# Сколько хранить времена отдельных скачиваний. Таблица растёт на строку с
-# каждой загрузкой, и без предела превращается в вечный журнал активности.
-# Одна запись — около 190 байт с индексами, так что год при ~1000 загрузках
-# в сутки — это ~70 МБ. Держим наравне с лентой (FEED_RETENTION_DAYS).
-EVENT_RETENTION_DAYS = int(os.environ.get("YTG_EVENT_RETENTION_DAYS", "365"))
-
-# Через сколько считать задачу зависшей и снимать её. Отдельная настройка,
-# а не множитель от TASK_TTL: прежняя запись `TASK_TTL_MINUTES * 120`
-# читалась как путаница минут с секундами, хотя означала «два TTL».
-STUCK_TASK_SEC = int(os.environ.get("YTG_STUCK_TASK_SEC", str(8 * 3600)))
-
-# Сроки хранения. Обе таблицы росли бессрочно, а ленту вдобавок целиком
-# перечитывала миграция при каждом старте. 0 отключает очистку.
-FEED_RETENTION_DAYS = int(os.environ.get("YTG_FEED_RETENTION_DAYS", "365"))
-DAILY_RETENTION_DAYS = int(os.environ.get("YTG_DAILY_RETENTION_DAYS", "730"))
-# Метрики производительности загрузок (тайминги, скорость, смена серверов).
-# Нужны, чтобы видеть, как часто загрузка упирается в DPI; месяца хватает.
-PERF_RETENTION_DAYS = int(os.environ.get("YTG_PERF_RETENTION_DAYS", "30"))
